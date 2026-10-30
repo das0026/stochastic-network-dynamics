@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "commonStructure.h"
+#include "samplers/daDiagnostics.hpp"
+#include "samplers/workerCpuTime.hpp"
 
 struct ProfileOptions {
     bool enabled{false};
@@ -90,9 +92,15 @@ struct SimulationConfig {
     double weight_perturb_prob{0.0};
     double weight_perturb_scale{0.0};
     ProfileOptions profile;
+    bool da_diagnostics{false};
+    bool cpu_timing{false};
+    bool egt_event_timing{false};
+    bool egt_sampler_counters{false};
+    std::string egt_rng_mode{"independent"};
+    std::uint64_t egt_stream_seed{42u};
     ConfigMetadata metadata;
     std::string event_log_path;
-    bool enable_asserts{true};
+    bool enable_asserts{false};
     UpdateMode update_mode{UpdateMode::AsyncSingle};
     std::size_t k_sync_events{1};
     std::string command_log_path;
@@ -106,15 +114,19 @@ struct SimulationConfig {
     double stable_delta{0.01};
     std::size_t zero_rate_grace{1};
     double voter_update_prob{1.0};
+    std::string voter_weight_mode{"probability"};
+    std::string voter_sample_timing{"batch"};
+    std::string voter_workload_mode{"simulation"};
+    std::string voter_execution_mode{"staged"};
+    bool voter_sampler_counters{false};
     std::size_t voter_steps{0};
     EdgeProbMode edge_prob_mode{EdgeProbMode::Uniform};
     double edge_prob_beta{1.0};
-    double power_alpha{2.0};
+    double power_alpha{3.0};
     std::string dynamic_mode{"none"};
     double dynamic_prob{0.0};
     std::size_t dynamic_batch_size{1};
     double dynamic_weight_range{0.2}; // jitter range r in [-r, r], factor = 1 + jitter
-    int alias_max_retries{0};
 };
 
 #include <cstdlib>
@@ -184,6 +196,7 @@ inline SimulationConfig parse_arguments(int argc, char** argv) {
             }
         } else if (arg == "--rng-seed") {
             config.rng_seed = static_cast<std::uint32_t>(std::stoul(require_value("--rng-seed")));
+            config.egt_stream_seed = config.rng_seed;
         } else if (arg == "--selection-mode") {
             const std::string mode = require_value("--selection-mode");
             if (mode == "node") {
@@ -238,6 +251,32 @@ inline SimulationConfig parse_arguments(int argc, char** argv) {
             }
         } else if (arg == "--edge-prob-beta") {
             config.edge_prob_beta = std::stod(require_value("--edge-prob-beta"));
+        } else if (arg == "--voter-weight-mode") {
+            config.voter_weight_mode = require_value("--voter-weight-mode");
+            if (config.voter_weight_mode != "probability" && config.voter_weight_mode != "unbounded") {
+                throw std::runtime_error("voter-weight-mode must be probability or unbounded");
+            }
+        } else if (arg == "--voter-sample-timing") {
+            config.voter_sample_timing = require_value("--voter-sample-timing");
+            if (config.voter_sample_timing != "batch" && config.voter_sample_timing != "per-draw") {
+                throw std::runtime_error("voter-sample-timing must be batch or per-draw");
+            }
+        } else if (arg == "--voter-workload-mode") {
+            config.voter_workload_mode = require_value("--voter-workload-mode");
+            if (config.voter_workload_mode != "simulation" && config.voter_workload_mode != "fixed") {
+                throw std::runtime_error("voter-workload-mode must be simulation or fixed");
+            }
+        } else if (arg == "--voter-sampler-counters") {
+            const std::string value = require_value("--voter-sampler-counters");
+            if (value != "0" && value != "1") {
+                throw std::invalid_argument("--voter-sampler-counters must be 0 or 1");
+            }
+            config.voter_sampler_counters = value == "1";
+        } else if (arg == "--voter-execution-mode") {
+            config.voter_execution_mode = require_value("--voter-execution-mode");
+            if (config.voter_execution_mode != "staged" && config.voter_execution_mode != "interleaved") {
+                throw std::runtime_error("voter-execution-mode must be staged or interleaved");
+            }
         } else if (arg == "--power-alpha") {
             config.power_alpha = std::stod(require_value("--power-alpha"));
         } else if (arg == "--dynamic-mode") {
@@ -317,6 +356,21 @@ inline SimulationConfig parse_arguments(int argc, char** argv) {
             config.profile.enabled = true;
             const std::string mode = require_value("--profile");
             config.profile.profiler_path = mode;
+        } else if (arg == "--da-diagnostics") {
+            config.da_diagnostics = parse_da_diagnostics(require_value("--da-diagnostics"));
+        } else if (arg == "--cpu-timing") {
+            config.cpu_timing = worker_cpu::parse_enabled(require_value("--cpu-timing"));
+        } else if (arg == "--egt-event-timing") {
+            config.egt_event_timing = worker_cpu::parse_enabled(require_value("--egt-event-timing"));
+        } else if (arg == "--egt-sampler-counters") {
+            config.egt_sampler_counters = worker_cpu::parse_enabled(require_value("--egt-sampler-counters"));
+        } else if (arg == "--egt-invariants") {
+            config.enable_asserts = worker_cpu::parse_enabled(require_value("--egt-invariants"));
+        } else if (arg == "--egt-rng-mode") {
+            config.egt_rng_mode = require_value("--egt-rng-mode");
+            if (config.egt_rng_mode != "independent" && config.egt_rng_mode != "legacy") {
+                throw std::runtime_error("egt-rng-mode must be independent or legacy");
+            }
         } else if (arg == "--disable-asserts") {
             config.enable_asserts = false;
         } else if (arg == "--update-mode") {
@@ -337,7 +391,7 @@ inline SimulationConfig parse_arguments(int argc, char** argv) {
         } else if (arg == "--rejection-max-attempts") {
             config.rejection_max_attempts = std::max(1, std::stoi(require_value("--rejection-max-attempts")));
         } else if (arg == "--alias-max-retries") {
-            config.alias_max_retries = std::max(0, std::stoi(require_value("--alias-max-retries")));
+            throw std::runtime_error("--alias-max-retries is no longer supported; DA retries until acceptance");
         } else if (arg == "--utility-aggregation") {
             const std::string mode = require_value("--utility-aggregation");
             if (mode == "average") {

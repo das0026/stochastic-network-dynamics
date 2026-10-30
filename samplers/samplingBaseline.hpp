@@ -46,10 +46,17 @@ class ISampler {
 public:
     virtual ~ISampler() = default;
 
+    void set_collect_counters(bool enabled) {
+        collect_counters_ = enabled;
+    }
+
     virtual void build(const std::vector<Probability>& weights) = 0;
     virtual EdgeId sample() = 0;
     virtual void update_weight(EdgeId edge, Probability weight) = 0;
     virtual Probability total_weight() const = 0;
+
+protected:
+    bool collect_counters_{true};
 };
 
 struct SampleCounters {
@@ -174,6 +181,11 @@ public:
     }
 
     EdgeId sample() override {
+        return collect_counters_ ? sample_impl<true>() : sample_impl<false>();
+    }
+
+    template <bool CollectCounters>
+    EdgeId sample_impl() {
         if (weights_.empty() || total_weight_ <= 0.0) {
             return kInvalidEdge;
         }
@@ -187,7 +199,7 @@ public:
         }
 
         for (int attempt = 0; attempt < max_attempts_; ++attempt) {
-            ++attempt_counters_;
+            if constexpr (CollectCounters) ++attempt_counters_;
             const std::size_t index = rng_.index(weights_.size());
             const EdgeId candidate = static_cast<EdgeId>(index);
             const double weight = weights_[candidate];
@@ -197,11 +209,11 @@ public:
             const double acceptance = weight / max_weight_;
             const double draw = rng_.unit();
             if (draw <= acceptance) {
-                ++success_counters_;
+                if constexpr (CollectCounters) ++success_counters_;
                 return candidate;
             }
         }
-        ++reject_counters_;
+        if constexpr (CollectCounters) ++reject_counters_;
         return kInvalidEdge;
     }
 

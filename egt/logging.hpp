@@ -47,6 +47,10 @@ inline void emit_config_snapshot(std::ostream& out, const SimulationConfig& conf
     out << "weight_perturb_scale=" << config.weight_perturb_scale << '\n';
     out << "strategy_count=" << config.strategy_count << '\n';
     out << "rng_seed=" << config.rng_seed << '\n';
+    out << "egt_rng_mode=" << config.egt_rng_mode << '\n';
+    out << "egt_event_timing=" << config.egt_event_timing << '\n';
+    out << "egt_sampler_counters=" << config.egt_sampler_counters << '\n';
+    out << "egt_invariants=" << config.enable_asserts << '\n';
     out << "rejection_max_attempts=" << config.rejection_max_attempts << '\n';
     auto agg_name = [](UtilityAggregation agg) {
         return agg == UtilityAggregation::Sum ? "sum" : "average";

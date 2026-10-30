@@ -1,20 +1,36 @@
 #pragma once
 
 #include <algorithm>
-#include <cassert>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <numeric>
-#include <utility>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "samplingBaseline.hpp"
 #include "random.hpp"
+#include "daDiagnostics.hpp"
+#include "daPrecision.hpp"
 
-class DynamicAliasSampler : public ISampler {
+struct DynamicAliasDefaultRng {
+    static std::size_t index(std::size_t upper) {
+        return Random::uniform_index(upper);
+    }
+
+    static double unit() {
+        return Random::uniform_close_open();
+    }
+};
+
+template <typename RandomSource, typename MassType = da_precision::Mass>
+class BasicDynamicAliasSampler : public ISampler {
 public:
+    using mass_type = MassType;
+
     struct Stats {
         std::size_t total_buckets = 0;
         std::size_t active_buckets = 0;
@@ -27,18 +43,32 @@ public:
         double avg_item_slots = 0.0;
         std::size_t max_item_slots = 0;
         std::size_t rebuild_count = 0;
+        double normalization_unit = 1.0;
+        double utilization = 0.0;
+        std::uint64_t update_count = 0;
+        std::uint64_t bin_adjustments = 0;
+        std::uint64_t last_update_adjustments = 0;
+        std::uint64_t max_update_adjustments = 0;
+        double mean_adjustments_per_update = 0.0;
     };
 
     void build(const std::vector<Probability>& weights) override {
-        clear_state();
+        const std::vector<Probability> snapshot(weights);
+        initialize(snapshot);
         rebuild_count_ = 0;
-        initialize(weights);
+        attempt_counters_ = 0;
+        success_counters_ = 0;
+        reject_counters_ = 0;
     }
 
     void rebuild(const std::vector<Probability>& weights) {
-        clear_state(false);
+        const std::vector<Probability> snapshot(weights);
+        initialize(snapshot);
         ++rebuild_count_;
-        initialize(weights);
+    }
+
+    void rebuild() {
+        rebuild(weights_);
     }
 
     std::size_t rebuild_count() const {
@@ -46,1147 +76,681 @@ public:
     }
 
     EdgeId sample() override {
-        auto try_sample = [&]() -> EdgeId {
-            if (S_tot_ <= kEps || active_buckets_.empty()) {
-                return kInvalidEdge;
-            }
-            const int retry_cap = std::max(1, max_retries_);
-            for (int attempt = 0; attempt < retry_cap; ++attempt) {
-                ++attempt_counters_;
-                const std::size_t index = rng_.index(active_buckets_.size());
-                const std::size_t bucket_index = to_index(active_buckets_[index]);
-                const BucketHot& bucket = hot_[bucket_index];
-                const double u = rng_.unit();
-                if (u < bucket.prob) {
-                    ++success_counters_;
-                    return bucket.main;
-                }
-                if (u < bucket.prob + bucket.alias_mass) {
-                    ++success_counters_;
-                    return bucket.alias;
-                }
-            }
-            return kInvalidEdge;
-        };
-
-        EdgeId result = try_sample();
-        if (result != kInvalidEdge) {
-            return result;
-        }
-
-        ++reject_counters_;
-        // If repeated residual hits occur, rebuild to refresh bucket_unit and layout.
-        rebuild(weights_);
-        result = try_sample();
-        if (result == kInvalidEdge) {
-            ++reject_counters_;
-        }
-        return result;
+        return collect_counters_ ? sample_impl<true>() : sample_impl<false>();
     }
 
-    void set_rng(const RngAdapter& rng) {
+    template <bool CollectCounters>
+    EdgeId sample_impl() {
+        if (active_buckets_.empty()) {
+            return kInvalidEdge;
+        }
+        while (true) {
+            if constexpr (CollectCounters) ++attempt_counters_;
+            const Position bucket_index = active_buckets_[rng_.index(active_buckets_.size())];
+            const BucketHot& bucket = hot_[bucket_index];
+            const Mass draw = rng_.unit();
+            if (draw < bucket.prob) {
+                if constexpr (CollectCounters) ++success_counters_;
+                return bucket.main;
+            }
+            if (draw < bucket.prob + bucket.alias_mass) {
+                if constexpr (CollectCounters) ++success_counters_;
+                return bucket.alias;
+            }
+            if constexpr (CollectCounters) ++reject_counters_;
+        }
+    }
+
+    void set_rng(const RandomSource& rng) {
         rng_ = rng;
     }
 
-    // max_retries = 0 => auto (ceil(log2(active_buckets)) on build).
-    void set_max_retries(int max_retries) {
-        if (max_retries > 0) {
-            max_retries_ = max_retries;
-            auto_retry_ = false;
+    void set_diagnostics(DaDiagnostics* diagnostics) {
+        diagnostics_ = diagnostics;
+    }
+
+    void observe_diagnostics() const {
+        if (diagnostics_) {
+            diagnostics_->observe(utilization());
         }
     }
 
     void update_weight(EdgeId item, Probability new_weight) override {
         if (item >= weights_.size()) {
+            throw std::out_of_range("DA update item is outside the fixed item set");
+        }
+        if (!std::isfinite(new_weight) || new_weight < 0.0) {
+            throw std::invalid_argument("DA weights must be finite and nonnegative");
+        }
+        if (diagnostics_) {
+            diagnostics_->record_update();
+        }
+        const Probability current = weights_[item];
+        if (new_weight == current) {
             return;
         }
-
-        ensure_capacity(static_cast<std::size_t>(item) + 1);
-
-        const double clipped = std::max<Probability>(0.0, new_weight);
-        const double current = weights_[item];
-        const double delta = clipped - current;
-        if (std::abs(delta) <= kEps) {
-            return;
+        Mass delta = (static_cast<Mass>(new_weight) - current) / bucket_unit_;
+        bool clear_portions = new_weight == 0.0;
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            const Mass target = static_cast<Mass>(new_weight) / bucket_unit_;
+            if (!std::isfinite(target) || (new_weight > 0.0 && target == Mass{0})) {
+                throw std::range_error("DA update is not representable in the selected precision");
+            }
+            const auto& represented = represented_mass_[item];
+            delta = (target - represented.sum) - represented.correction;
+            clear_portions = clear_portions || (delta < Mass{0} && target < represented.value() / Mass{2});
         }
-
-        weights_[item] = clipped;
-        total_weight_ += delta;
-        total_delta_ += delta;
-        if (bucket_unit_ <= kEps) {
-            bucket_unit_ = 1.0;
+        if (!std::isfinite(delta) || (delta == Mass{0} &&
+                std::numeric_limits<Mass>::digits != std::numeric_limits<double>::digits)) {
+            throw std::range_error("DA update is not representable in the selected precision");
         }
-
-        const double normalized_delta = delta / bucket_unit_;
-        if (normalized_delta > 0.0) {
-            add_mass(item, normalized_delta);
-        } else {
-            remove_mass(item, -normalized_delta);
+        Accumulator next_total = total_weight_;
+        next_total.add(-static_cast<Mass>(current));
+        next_total.add(new_weight);
+        if (!std::isfinite(next_total.value())) {
+            throw std::overflow_error("DA total weight exceeds the selected precision");
         }
-
-        total_weight_ = std::max(total_weight_, 0.0);
-#ifndef NDEBUG
-        const double running_mass = std::accumulate(
-            hot_.begin(),
-            hot_.end(),
-            0.0,
-            [](double acc, const BucketHot& bucket) {
-                return acc + bucket.prob + bucket.alias_mass;
-            });
-        const double expected_mass = total_weight_ / bucket_unit_;
-        assert(std::abs(running_mass - S_tot_) < 1e-6);
-        assert(std::abs(expected_mass - S_tot_) < 1e-6);
-#endif
+        if (delta > Mass{0}) {
+            add_mass(item, delta);
+        } else if (delta < Mass{0} || clear_portions) {
+            remove_mass(item, -delta, clear_portions);
+            if (new_weight > 0.0 && positive_portions_empty(item)) {
+                add_mass(item, static_cast<Mass>(new_weight) / bucket_unit_);
+            }
+        }
+        total_weight_ = next_total;
+        weights_[item] = new_weight;
+        if (active_buckets_.empty()) {
+            total_weight_ = Accumulator{};
+        }
     }
 
     Probability total_weight() const override {
-        return total_weight_;
+        return static_cast<Probability>(std::max(Mass{0}, total_weight_.value()));
+    }
+
+    double utilization() const {
+        if (active_buckets_.empty()) {
+            return 0.0;
+        }
+        const Mass occupied = total_weight_.value() / bucket_unit_;
+        return static_cast<double>(std::clamp(occupied / static_cast<Mass>(active_buckets_.size()), Mass{0}, Mass{1}));
+    }
+
+    double normalization_unit() const {
+        return static_cast<double>(bucket_unit_);
+    }
+
+    std::uint64_t update_count() const {
+        return diagnostics_ ? diagnostics_->updates : 0;
+    }
+
+    std::uint64_t bin_adjustment_count() const {
+        return diagnostics_ ? diagnostics_->bin_adjustments : 0;
     }
 
     Stats stats() const {
         Stats result;
         result.total_buckets = hot_.size();
-        result.S_tot = S_tot_;
+        result.active_buckets = active_buckets_.size();
+        result.empty_buckets = empty_buckets_.size();
+        result.spare_candidates = free_alias_buckets_.size();
+        result.S_tot = static_cast<double>(total_weight_.value() / bucket_unit_);
         result.rebuild_count = rebuild_count_;
-
-        double residual_sum = 0.0;
-        std::size_t active = 0;
-        std::size_t empty = 0;
-        std::size_t spare = 0;
-        for (const BucketHot& bucket : hot_) {
-            const double residual = bucket_residual(bucket);
-            residual_sum += residual;
-            if (bucket.prob + bucket.alias_mass > kEps) {
-                ++active;
+        result.normalization_unit = normalization_unit();
+        result.utilization = utilization();
+        if (!active_buckets_.empty()) {
+            result.residual_mass = std::max(0.0, static_cast<double>(active_buckets_.size()) - result.S_tot);
+            result.p_redraw = 1.0 - result.utilization;
+            result.expected_attempts = result.utilization > 0.0
+                                           ? 1.0 / result.utilization
+                                           : std::numeric_limits<double>::infinity();
+        }
+        std::vector<std::size_t> portions(weights_.size(), 0);
+        std::size_t total_portions = 0;
+        for (const auto& bucket : hot_) {
+            if (bucket.prob > Mass{0}) {
+                ++portions[bucket.main];
+                ++total_portions;
             }
-            if (bucket.prob <= kEps && bucket.alias_mass <= kEps) {
-                ++empty;
-            }
-            if (is_spare_candidate(bucket)) {
-                ++spare;
-            }
-        }
-
-        result.active_buckets = active;
-        result.empty_buckets = empty;
-        result.spare_candidates = spare;
-        result.residual_mass = residual_sum;
-        if (result.total_buckets > 0) {
-            result.p_redraw = residual_sum / static_cast<double>(result.total_buckets);
-        }
-        if (S_tot_ > kEps && result.total_buckets > 0) {
-            result.expected_attempts = static_cast<double>(result.total_buckets) / S_tot_;
-        }
-
-        std::size_t item_count = weights_.size();
-        if (item_count == 0) {
-            item_count = slot_head_.size();
-        }
-        if (item_count == 0) {
-            item_count = 1;
-        }
-        double total_slots = 0.0;
-        std::size_t max_slots = 0;
-        for (std::size_t i = 0; i < item_count; ++i) {
-            std::size_t slot_count = 0;
-            if (i < slot_count_.size()) {
-                slot_count = slot_count_[i];
-            }
-            total_slots += static_cast<double>(slot_count);
-            if (slot_count > max_slots) {
-                max_slots = slot_count;
+            if (bucket.alias_mass > Mass{0}) {
+                ++portions[bucket.alias];
+                ++total_portions;
             }
         }
-        result.avg_item_slots = total_slots / static_cast<double>(item_count);
-        result.max_item_slots = max_slots;
+        if (!portions.empty()) {
+            result.avg_item_slots = static_cast<double>(total_portions) / portions.size();
+            result.max_item_slots = *std::max_element(portions.begin(), portions.end());
+        }
+        if (diagnostics_) {
+            result.update_count = diagnostics_->updates;
+            result.bin_adjustments = diagnostics_->bin_adjustments;
+            result.last_update_adjustments = diagnostics_->last_update_adjustments;
+            result.max_update_adjustments = diagnostics_->max_update_adjustments;
+            result.mean_adjustments_per_update = diagnostics_->mean_adjustments();
+        }
         return result;
     }
 
     SampleCounters consume_counters() {
-        SampleCounters out{attempt_counters_, success_counters_, reject_counters_};
+        const SampleCounters result{attempt_counters_, success_counters_, reject_counters_};
         attempt_counters_ = 0;
         success_counters_ = 0;
         reject_counters_ = 0;
-        return out;
+        return result;
+    }
+
+    bool validate(std::string* message = nullptr) const {
+        auto fail = [&](const std::string& reason) {
+            if (message) {
+                *message = reason;
+            }
+            return false;
+        };
+        std::vector<long double> represented(weights_.size(), 0.0L);
+        std::array<std::vector<bool>, 4> visited;
+        for (auto& index_visited : visited) {
+            index_visited.assign(hot_.size(), false);
+        }
+        for (std::size_t kind = 0; kind < indices_.size(); ++kind) {
+            const auto& index = indices_[kind];
+            for (std::size_t item = 0; item < weights_.size(); ++item) {
+                Position previous = kNoPosition;
+                Position node_id = index.heads[item];
+                std::size_t traversed = 0;
+                while (node_id != kNoPosition) {
+                    if (node_id >= index.nodes.size() || ++traversed > hot_.size()) {
+                        return fail("DA index contains an invalid node or a cycle");
+                    }
+                    const auto& node = index.nodes[node_id];
+                    if (node.bucket >= hot_.size() || visited[kind][node.bucket]) {
+                        return fail("DA index contains an invalid or duplicate bin");
+                    }
+                    const auto& membership = cold_[node.bucket].memberships[kind];
+                    if (node.previous != previous || membership.owner != item ||
+                        membership.node != node_id || desired_owner(node.bucket, kind) != item) {
+                        return fail("DA index membership or back pointer is inconsistent");
+                    }
+                    visited[kind][node.bucket] = true;
+                    previous = node_id;
+                    node_id = node.next;
+                }
+            }
+        }
+        auto valid_global_index = [&](const std::vector<Position>& bins, GlobalIndex kind) {
+            for (std::size_t position = 0; position < bins.size(); ++position) {
+                if (bins[position] >= cold_.size() ||
+                    global_position(cold_[bins[position]], kind) != position) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!valid_global_index(active_buckets_, GlobalIndex::Active) ||
+            !valid_global_index(empty_buckets_, GlobalIndex::Empty) ||
+            !valid_global_index(free_alias_buckets_, GlobalIndex::FreeAlias)) {
+            return fail("DA global index back pointer is inconsistent");
+        }
+        for (std::size_t bucket_index = 0; bucket_index < hot_.size(); ++bucket_index) {
+            const auto& bucket = hot_[bucket_index];
+            const auto& cold = cold_[bucket_index];
+            if (bucket.prob < Mass{0} || bucket.alias_mass < Mass{0} ||
+                bucket.prob + bucket.alias_mass > Mass{1}) {
+                return fail("DA bin capacity invariant is violated");
+            }
+            if ((bucket.prob > Mass{0} && bucket.main >= weights_.size()) ||
+                (bucket.alias_mass > Mass{0} && bucket.alias >= weights_.size()) ||
+                (bucket.alias_mass == Mass{0} && bucket.alias != kInvalidEdge)) {
+                return fail("DA positive portion or cleared alias has an invalid identifier");
+            }
+            const bool active = bucket.prob + bucket.alias_mass > Mass{0};
+            if (!active && (bucket.main != kInvalidEdge || bucket.alias != kInvalidEdge)) {
+                return fail("DA empty bin retains an identifier");
+            }
+            if ((cold.active != kNoPosition) != active ||
+                (cold.empty != kNoPosition) == active ||
+                (cold.free_alias != kNoPosition) !=
+                    (active && bucket.alias == kInvalidEdge && residual(bucket) > Mass{0})) {
+                return fail("DA global index membership is inconsistent");
+            }
+            for (std::size_t kind = 0; kind < indices_.size(); ++kind) {
+                const EdgeId owner = desired_owner(bucket_index, kind);
+                if (visited[kind][bucket_index] != (owner != kInvalidEdge) ||
+                    cold.memberships[kind].owner != owner) {
+                    return fail("DA per-item index eligibility is inconsistent");
+                }
+            }
+            if (bucket.prob > Mass{0}) {
+                represented[bucket.main] += bucket.prob;
+            }
+            if (bucket.alias_mass > Mass{0}) {
+                represented[bucket.alias] += bucket.alias_mass;
+            }
+        }
+        CompensatedAccumulator<long double> total;
+        for (std::size_t item = 0; item < weights_.size(); ++item) {
+            const long double expected = static_cast<long double>(weights_[item]) / bucket_unit_;
+            const long double tolerance = 1e-10L * std::max(std::abs(expected), 1e-18L);
+            if (std::abs(represented[item] - expected) > tolerance) {
+                std::ostringstream detail;
+                detail.precision(20);
+                detail << "DA per-item represented mass does not match its weight: item=" << item
+                       << ", expected=" << expected << ", represented=" << represented[item];
+                return fail(detail.str());
+            }
+            total.add(weights_[item]);
+        }
+        if (std::abs(total.value() - total_weight_.value()) >
+            1e-12L * std::max(std::abs(total.value()), 1e-30L)) {
+            return fail("DA total weight is inconsistent");
+        }
+        return true;
     }
 
 private:
-    enum class SlotKind : uint8_t { Main = 0, Alias = 1 };
+    using Mass = MassType;
+    using Position = std::uint32_t;
+    static constexpr Position kNoPosition = std::numeric_limits<Position>::max();
+    enum class GlobalIndex { Active, Empty, FreeAlias };
+    enum ItemIndexKind : std::size_t { MainPositive, AliasPositive, MainCapacity, AliasCapacity };
 
-    using BucketIndex = std::uint32_t;
-    using PosIndex = std::uint32_t;
-    using ItemPos = std::int32_t;
+    template <typename Value>
+    struct CompensatedAccumulator {
+        Value sum = Value{0};
+        Value correction = Value{0};
+
+        void add(Value value) {
+            const Value updated = sum + value;
+            correction += std::abs(sum) >= std::abs(value)
+                              ? (sum - updated) + value
+                              : (value - updated) + sum;
+            sum = updated;
+        }
+
+        Value value() const {
+            return sum + correction;
+        }
+    };
+
+    using Accumulator = CompensatedAccumulator<Mass>;
 
     struct BucketHot {
         EdgeId main = kInvalidEdge;
         EdgeId alias = kInvalidEdge;
-        double prob = 0.0;
-        double alias_mass = 0.0;
+        Mass prob = Mass{0};
+        Mass alias_mass = Mass{0};
+    };
+
+    struct Membership {
+        EdgeId owner = kInvalidEdge;
+        Position node = kNoPosition;
     };
 
     struct BucketCold {
-        ItemPos pos_in_item_main = -1;
-        ItemPos pos_in_item_alias = -1;
-        ItemPos pos_in_spare_any = -1;
-        ItemPos pos_in_spare_by_main = -1;
-        PosIndex active_pos = kInvalidIndex;
-        ItemPos alias_resid_pos = -1;
-        ItemPos main_no_alias_pos = -1;
-        PosIndex empty_pos = kInvalidIndex;
+        std::array<Membership, 4> memberships{};
+        Position active = kNoPosition;
+        Position empty = kNoPosition;
+        Position free_alias = kNoPosition;
     };
 
-    struct SlotNode {
-        BucketIndex bucket = 0;
-        SlotKind kind = SlotKind::Main;
-        ItemPos next = -1;
-        ItemPos prev = -1;
+    struct IndexNode {
+        Position bucket = kNoPosition;
+        Position previous = kNoPosition;
+        Position next = kNoPosition;
     };
 
-    struct BucketListNode {
-        BucketIndex bucket = 0;
-        ItemPos next = -1;
-        ItemPos prev = -1;
+    struct ItemIndex {
+        std::vector<Position> heads;
+        std::vector<IndexNode> nodes;
+        std::vector<Position> free_nodes;
     };
-
-    static constexpr double kEps = 1e-12;
-    static constexpr int kRetryThreshold = 8;
-    static constexpr EdgeId kInvalidEdge = std::numeric_limits<EdgeId>::max();
-    static constexpr PosIndex kInvalidIndex = std::numeric_limits<PosIndex>::max();
-    static constexpr ItemPos kInvalidItemPos = -1;
 
     std::vector<BucketHot> hot_;
     std::vector<BucketCold> cold_;
-    std::vector<BucketIndex> active_buckets_;
-    std::vector<BucketIndex> empty_buckets_;
-    std::vector<BucketIndex> spare_any_;
-    std::vector<BucketListNode> spare_by_main_pool_;
-    std::vector<ItemPos> spare_by_main_free_;
-    std::vector<ItemPos> spare_by_main_head_;
-
-    std::vector<BucketListNode> alias_resid_pool_;
-    std::vector<ItemPos> alias_resid_free_;
-    std::vector<ItemPos> alias_resid_head_;
-
-    std::vector<BucketListNode> main_no_alias_pool_;
-    std::vector<ItemPos> main_no_alias_free_;
-    std::vector<ItemPos> main_no_alias_head_;
-    std::vector<SlotNode> slot_pool_;
-    std::vector<ItemPos> slot_free_;
-    std::vector<ItemPos> slot_head_;
-    std::vector<std::uint32_t> slot_count_;
+    std::vector<Position> active_buckets_;
+    std::vector<Position> empty_buckets_;
+    std::vector<Position> free_alias_buckets_;
+    std::array<ItemIndex, 4> indices_;
     std::vector<Probability> weights_;
+    std::vector<Accumulator> represented_mass_;
+    Accumulator total_weight_;
+    Mass bucket_unit_ = Mass{1};
+    RandomSource rng_{};
+    std::size_t rebuild_count_ = 0;
+    std::uint64_t attempt_counters_ = 0;
+    std::uint64_t success_counters_ = 0;
+    std::uint64_t reject_counters_ = 0;
+    DaDiagnostics* diagnostics_ = nullptr;
 
-    double total_weight_{0.0};
-    double total_base_{0.0};
-    double bucket_unit_{1.0};
-    double total_delta_{0.0};
-    double S_tot_{0.0};
-
-    RngAdapter rng_{};
-    std::size_t rebuild_count_{0};
-    int max_retries_{8};
-    bool auto_retry_{true};
-    std::uint64_t attempt_counters_{0};
-    std::uint64_t success_counters_{0};
-    std::uint64_t reject_counters_{0};
-
-    static double clamp01(double value) {
-        if (value < 0.0) {
-            return 0.0;
+    static Mass residual(const BucketHot& bucket) {
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            const Mass larger = std::max(bucket.prob, bucket.alias_mass);
+            const Mass smaller = std::min(bucket.prob, bucket.alias_mass);
+            return std::max(Mass{0}, (Mass{1} - larger) - smaller);
         }
-        if (value > 1.0) {
-            return 1.0;
-        }
-        return value;
+        return std::max(Mass{0}, Mass{1} - (bucket.prob + bucket.alias_mass));
     }
 
-    static double clamp_residual(double value) {
-        if (value < 0.0) {
-            return 0.0;
+    static Position& global_position(BucketCold& bucket, GlobalIndex kind) {
+        if (kind == GlobalIndex::Active) {
+            return bucket.active;
         }
-        if (value > 1.0) {
-            return 1.0;
+        return kind == GlobalIndex::Empty ? bucket.empty : bucket.free_alias;
+    }
+
+    static Position global_position(const BucketCold& bucket, GlobalIndex kind) {
+        if (kind == GlobalIndex::Active) {
+            return bucket.active;
         }
-        return value;
+        return kind == GlobalIndex::Empty ? bucket.empty : bucket.free_alias;
     }
 
-    static std::size_t to_index(BucketIndex index) {
-        return static_cast<std::size_t>(index);
-    }
-
-    static BucketIndex to_bucket_index(std::size_t index) {
-        return static_cast<BucketIndex>(index);
-    }
-
-    ItemPos allocate_slot_node() {
-        if (!slot_free_.empty()) {
-            const ItemPos id = slot_free_.back();
-            slot_free_.pop_back();
-            return id;
+    static Position checked_position(std::size_t value) {
+        if (value >= kNoPosition) {
+            throw std::length_error("DA bin or index capacity exceeds 32-bit identifiers");
         }
-        slot_pool_.push_back(SlotNode{});
-        return static_cast<ItemPos>(slot_pool_.size() - 1);
+        return static_cast<Position>(value);
     }
 
-    void release_slot_node(ItemPos id) {
-        if (id >= 0) {
-            slot_free_.push_back(id);
+    void sync_global(Position bucket_index, std::vector<Position>& bins,
+                     GlobalIndex kind, bool eligible) {
+        Position& position = global_position(cold_[bucket_index], kind);
+        if (eligible && position == kNoPosition) {
+            position = checked_position(bins.size());
+            bins.push_back(bucket_index);
+        } else if (!eligible && position != kNoPosition) {
+            const Position last = bins.back();
+            bins[position] = last;
+            global_position(cold_[last], kind) = position;
+            bins.pop_back();
+            position = kNoPosition;
         }
     }
 
-    void attach_slot(EdgeId item, ItemPos node_id) {
-        if (item == kInvalidEdge || static_cast<std::size_t>(item) >= slot_head_.size()) {
+    EdgeId desired_owner(std::size_t bucket_index, std::size_t kind) const {
+        const auto& bucket = hot_[bucket_index];
+        if (kind == MainPositive) {
+            return bucket.prob > Mass{0} ? bucket.main : kInvalidEdge;
+        }
+        if (kind == AliasPositive) {
+            return bucket.alias_mass > Mass{0} ? bucket.alias : kInvalidEdge;
+        }
+        if (residual(bucket) <= Mass{0}) {
+            return kInvalidEdge;
+        }
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            if (kind == MainCapacity) {
+                return Mass{1} - bucket.alias_mass > bucket.prob ? bucket.main : kInvalidEdge;
+            }
+            return bucket.alias_mass > Mass{0} && Mass{1} - bucket.prob > bucket.alias_mass
+                       ? bucket.alias : kInvalidEdge;
+        }
+        if (kind == MainCapacity) {
+            return bucket.main;
+        }
+        return bucket.alias_mass > Mass{0} ? bucket.alias : kInvalidEdge;
+    }
+
+    void sync_item(Position bucket_index, std::size_t kind, EdgeId owner) {
+        auto& index = indices_[kind];
+        auto& membership = cold_[bucket_index].memberships[kind];
+        if (membership.owner == owner) {
             return;
         }
-        SlotNode& node = slot_pool_[static_cast<std::size_t>(node_id)];
-        node.prev = kInvalidItemPos;
-        node.next = slot_head_[item];
-        if (node.next != kInvalidItemPos) {
-            slot_pool_[static_cast<std::size_t>(node.next)].prev = node_id;
+        if (membership.owner != kInvalidEdge) {
+            const Position node_id = membership.node;
+            const IndexNode node = index.nodes[node_id];
+            if (node.previous == kNoPosition) {
+                index.heads[membership.owner] = node.next;
+            } else {
+                index.nodes[node.previous].next = node.next;
+            }
+            if (node.next != kNoPosition) {
+                index.nodes[node.next].previous = node.previous;
+            }
+            index.free_nodes.push_back(node_id);
+            membership = Membership{};
         }
-        slot_head_[item] = node_id;
-        slot_count_[item] += 1;
-    }
-
-    void detach_slot(EdgeId item, ItemPos node_id) {
-        if (item == kInvalidEdge || node_id == kInvalidItemPos) {
-            return;
-        }
-        SlotNode& node = slot_pool_[static_cast<std::size_t>(node_id)];
-        if (node.prev != kInvalidItemPos) {
-            slot_pool_[static_cast<std::size_t>(node.prev)].next = node.next;
-        } else if (static_cast<std::size_t>(item) < slot_head_.size()) {
-            slot_head_[item] = node.next;
-        }
-        if (node.next != kInvalidItemPos) {
-            slot_pool_[static_cast<std::size_t>(node.next)].prev = node.prev;
-        }
-        node.next = kInvalidItemPos;
-        node.prev = kInvalidItemPos;
-        if (static_cast<std::size_t>(item) < slot_count_.size() && slot_count_[item] > 0) {
-            slot_count_[item] -= 1;
-        }
-        release_slot_node(node_id);
-    }
-
-    ItemPos allocate_bucket_list_node(std::vector<BucketListNode>& pool,
-                                      std::vector<ItemPos>& free_list) {
-        if (!free_list.empty()) {
-            const ItemPos id = free_list.back();
-            free_list.pop_back();
-            return id;
-        }
-        pool.push_back(BucketListNode{});
-        return static_cast<ItemPos>(pool.size() - 1);
-    }
-
-    void release_bucket_list_node(std::vector<ItemPos>& free_list, ItemPos id) {
-        if (id >= 0) {
-            free_list.push_back(id);
+        if (owner != kInvalidEdge) {
+            Position node_id;
+            if (index.free_nodes.empty()) {
+                node_id = checked_position(index.nodes.size());
+                index.nodes.push_back(IndexNode{});
+            } else {
+                node_id = index.free_nodes.back();
+                index.free_nodes.pop_back();
+            }
+            const Position next = index.heads[owner];
+            index.nodes[node_id] = IndexNode{bucket_index, kNoPosition, next};
+            if (next != kNoPosition) {
+                index.nodes[next].previous = node_id;
+            }
+            index.heads[owner] = node_id;
+            membership = Membership{owner, node_id};
         }
     }
 
-    void attach_bucket_list_node(std::vector<BucketListNode>& pool,
-                                 std::vector<ItemPos>& heads,
-                                 std::vector<ItemPos>& free_list,
-                                 EdgeId item,
-                                 BucketIndex bucket,
-                                 ItemPos& pos) {
-        if (item == kInvalidEdge || static_cast<std::size_t>(item) >= heads.size()) {
-            return;
+    void maintain(Position bucket_index) {
+        auto& bucket = hot_[bucket_index];
+        if (bucket.alias_mass == Mass{0}) {
+            bucket.alias = kInvalidEdge;
         }
-        const ItemPos node_id = allocate_bucket_list_node(pool, free_list);
-        BucketListNode& node = pool[static_cast<std::size_t>(node_id)];
-        node.bucket = bucket;
-        node.prev = kInvalidItemPos;
-        node.next = heads[item];
-        if (node.next != kInvalidItemPos) {
-            pool[static_cast<std::size_t>(node.next)].prev = node_id;
+        const bool active = bucket.prob + bucket.alias_mass > Mass{0};
+        if (!active) {
+            bucket.main = kInvalidEdge;
+            bucket.alias = kInvalidEdge;
         }
-        heads[item] = node_id;
-        pos = node_id;
+        for (std::size_t kind = 0; kind < indices_.size(); ++kind) {
+            sync_item(bucket_index, kind, active ? desired_owner(bucket_index, kind) : kInvalidEdge);
+        }
+        sync_global(bucket_index, active_buckets_, GlobalIndex::Active, active);
+        sync_global(bucket_index, empty_buckets_, GlobalIndex::Empty, !active);
+        sync_global(bucket_index, free_alias_buckets_, GlobalIndex::FreeAlias,
+                    active && bucket.alias == kInvalidEdge && residual(bucket) > Mass{0});
     }
 
-    void detach_bucket_list_node(std::vector<BucketListNode>& pool,
-                                 std::vector<ItemPos>& heads,
-                                 std::vector<ItemPos>& free_list,
-                                 EdgeId item,
-                                 ItemPos& pos) {
-        if (item == kInvalidEdge || pos == kInvalidItemPos) {
-            return;
-        }
-        BucketListNode& node = pool[static_cast<std::size_t>(pos)];
-        if (node.prev != kInvalidItemPos) {
-            pool[static_cast<std::size_t>(node.prev)].next = node.next;
-        } else if (static_cast<std::size_t>(item) < heads.size()) {
-            heads[item] = node.next;
-        }
-        if (node.next != kInvalidItemPos) {
-            pool[static_cast<std::size_t>(node.next)].prev = node.prev;
-        }
-        node.next = kInvalidItemPos;
-        node.prev = kInvalidItemPos;
-        release_bucket_list_node(free_list, pos);
-        pos = kInvalidItemPos;
+    Position first_bucket(EdgeId item, std::size_t kind) const {
+        const auto& index = indices_[kind];
+        const Position head = index.heads[item];
+        return head == kNoPosition ? kNoPosition : index.nodes[head].bucket;
     }
 
-    static double bucket_residual(const BucketHot& bucket) {
-        return clamp_residual(1.0 - bucket.prob - bucket.alias_mass);
+    bool positive_portions_empty(EdgeId item) const {
+        return first_bucket(item, MainPositive) == kNoPosition && first_bucket(item, AliasPositive) == kNoPosition;
+    }
+
+    void record_adjustment() {
+        if (diagnostics_) {
+            diagnostics_->record_adjustment();
+        }
+    }
+
+    void track_portion(EdgeId item, Mass previous, Mass next) {
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            represented_mass_[item].add(-previous);
+            represented_mass_[item].add(next);
+        }
+    }
+
+    bool fill(Position bucket_index, EdgeId item, bool alias_slot, Mass& remaining) {
+        auto& bucket = hot_[bucket_index];
+        Mass& portion = alias_slot ? bucket.alias_mass : bucket.prob;
+        const Mass previous = portion;
+        const Mass other = alias_slot ? bucket.prob : bucket.alias_mass;
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            const Mass limit = Mass{1} - other;
+            const Mass capacity = std::max(Mass{0}, limit - portion);
+            const Mass take = std::min(remaining, capacity);
+            Mass next_portion = take == capacity ? limit : portion + take;
+            Mass added = next_portion - portion;
+            if (added > remaining) {
+                next_portion = std::nextafter(next_portion, portion);
+                added = next_portion - portion;
+            }
+            if (added <= Mass{0}) {
+                return false;
+            }
+            portion = next_portion;
+            remaining = added == remaining ? Mass{0} : remaining - added;
+        } else {
+            const Mass capacity = residual(bucket);
+            const Mass take = std::min(remaining, capacity);
+            portion = take == capacity ? Mass{1} - other : portion + take;
+            remaining = take == remaining ? Mass{0} : remaining - take;
+        }
+        if (alias_slot) {
+            bucket.alias = item;
+        } else {
+            bucket.main = item;
+        }
+        track_portion(item, previous, portion);
+        record_adjustment();
+        maintain(bucket_index);
+        return true;
+    }
+
+    void add_mass(EdgeId item, Mass remaining) {
+        for (const std::size_t kind : {AliasCapacity, MainCapacity}) {
+            while (remaining > Mass{0}) {
+                const Position bucket_index = first_bucket(item, kind);
+                if (bucket_index == kNoPosition) {
+                    break;
+                }
+                if (!fill(bucket_index, item, kind == AliasCapacity, remaining)) {
+                    break;
+                }
+            }
+        }
+        while (remaining > Mass{0} && !free_alias_buckets_.empty()) {
+            if (!fill(free_alias_buckets_.back(), item, true, remaining)) {
+                throw std::logic_error("DA free alias capacity is not representable");
+            }
+        }
+        while (remaining > Mass{0}) {
+            Position bucket_index;
+            if (empty_buckets_.empty()) {
+                bucket_index = checked_position(hot_.size());
+                hot_.push_back(BucketHot{});
+                cold_.push_back(BucketCold{});
+            } else {
+                bucket_index = empty_buckets_.back();
+            }
+            const Mass take = std::min(remaining, Mass{1});
+            hot_[bucket_index] = BucketHot{item, kInvalidEdge, take, Mass{0}};
+            track_portion(item, Mass{0}, take);
+            remaining = take == remaining ? Mass{0} : remaining - take;
+            record_adjustment();
+            maintain(bucket_index);
+        }
+    }
+
+    void remove_mass(EdgeId item, Mass remaining, bool remove_all) {
+        const Mass requested = remaining;
+        for (const std::size_t kind : {AliasPositive, MainPositive}) {
+            while (remaining > Mass{0} || remove_all) {
+                const Position bucket_index = first_bucket(item, kind);
+                if (bucket_index == kNoPosition) {
+                    break;
+                }
+                auto& bucket = hot_[bucket_index];
+                Mass& portion = kind == AliasPositive ? bucket.alias_mass : bucket.prob;
+                const Mass previous = portion;
+                const Mass take = remove_all ? portion : std::min(remaining, portion);
+                portion = take == portion ? Mass{0} : portion - take;
+                track_portion(item, previous, portion);
+                remaining = take >= remaining ? Mass{0} : remaining - take;
+                record_adjustment();
+                maintain(bucket_index);
+            }
+        }
+        if (!remove_all && remaining > Mass(1e-12L) * std::max(requested, Mass(1e-30L))) {
+            throw std::logic_error("DA removal exceeds the represented item mass");
+        }
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            if (remove_all) represented_mass_[item] = Accumulator{};
+        }
     }
 
     void initialize(const std::vector<Probability>& weights) {
+        checked_position(weights.size());
+        Accumulator total;
+        for (const Probability weight : weights) {
+            if (!std::isfinite(weight) || weight < 0.0) {
+                throw std::invalid_argument("DA weights must be finite and nonnegative");
+            }
+            total.add(weight);
+        }
+        if (!std::isfinite(total.value())) {
+            throw std::overflow_error("DA total weight exceeds the selected precision");
+        }
+        const Mass unit = total.value() > Mass{0} && !weights.empty()
+                              ? total.value() / static_cast<Mass>(weights.size())
+                              : Mass{1};
+        if (!std::isfinite(unit) || unit <= Mass{0}) {
+            throw std::range_error("DA normalization unit is not representable in the selected precision");
+        }
+        for (const Probability weight : weights) {
+            const Mass scaled = static_cast<Mass>(weight) / unit;
+            if (!std::isfinite(scaled) || (weight > 0.0 && scaled == Mass{0})) {
+                throw std::range_error("DA normalized weight is not representable in the selected precision");
+            }
+        }
         weights_ = weights;
-        total_weight_ = std::accumulate(weights_.begin(), weights_.end(), 0.0);
-        total_base_ = total_weight_;
-
-        const std::size_t item_count = weights_.size();
-        slot_pool_.clear();
-        slot_pool_.reserve(item_count * 2);
-        slot_free_.clear();
-        slot_free_.reserve(item_count);
-        slot_head_.assign(item_count, kInvalidItemPos);
-        slot_count_.assign(item_count, 0);
-        spare_by_main_pool_.clear();
-        spare_by_main_pool_.reserve(std::max<std::size_t>(1, item_count / 16));
-        spare_by_main_free_.clear();
-        spare_by_main_free_.reserve(std::max<std::size_t>(1, item_count / 16));
-        spare_by_main_head_.assign(item_count, kInvalidItemPos);
-
-        alias_resid_pool_.clear();
-        alias_resid_pool_.reserve(std::max<std::size_t>(1, item_count / 8));
-        alias_resid_free_.clear();
-        alias_resid_free_.reserve(std::max<std::size_t>(1, item_count / 8));
-        alias_resid_head_.assign(item_count, kInvalidItemPos);
-
-        main_no_alias_pool_.clear();
-        main_no_alias_pool_.reserve(std::max<std::size_t>(1, item_count / 8));
-        main_no_alias_free_.clear();
-        main_no_alias_free_.reserve(std::max<std::size_t>(1, item_count / 8));
-        main_no_alias_head_.assign(item_count, kInvalidItemPos);
-
-        if (item_count == 0 || total_weight_ <= kEps) {
-            bucket_unit_ = 1.0;
-            return;
+        if constexpr (std::numeric_limits<Mass>::digits == std::numeric_limits<double>::digits) {
+            represented_mass_.assign(weights.size(), Accumulator{});
         }
-
-        bucket_unit_ = total_base_ / static_cast<double>(item_count);
-        if (bucket_unit_ <= kEps) {
-            bucket_unit_ = 1.0;
-        }
-
-        std::vector<double> scaled(item_count, 0.0);
-        for (std::size_t i = 0; i < item_count; ++i) {
-            scaled[i] = weights_[i] * static_cast<double>(item_count) / total_weight_;
-        }
-
-        std::vector<double> prob(item_count, 0.0);
-        std::vector<std::size_t> alias(item_count, 0);
-        std::vector<std::size_t> small;
-        std::vector<std::size_t> large;
-        small.reserve(item_count);
-        large.reserve(item_count);
-
-        for (std::size_t i = 0; i < item_count; ++i) {
-            if (scaled[i] < 1.0) {
-                small.push_back(i);
-            } else {
-                large.push_back(i);
-            }
-        }
-
-        while (!small.empty() && !large.empty()) {
-            const std::size_t s = small.back();
-            small.pop_back();
-            const std::size_t l = large.back();
-            large.pop_back();
-
-            prob[s] = scaled[s];
-            alias[s] = l;
-            scaled[l] = (scaled[l] + scaled[s]) - 1.0;
-
-            if (scaled[l] < 1.0) {
-                small.push_back(l);
-            } else {
-                large.push_back(l);
-            }
-        }
-
-        while (!large.empty()) {
-            prob[large.back()] = 1.0;
-            alias[large.back()] = large.back();
-            large.pop_back();
-        }
-
-        while (!small.empty()) {
-            prob[small.back()] = 1.0;
-            alias[small.back()] = small.back();
-            small.pop_back();
-        }
-
-        hot_.reserve(item_count);
-        cold_.reserve(item_count);
-        active_buckets_.reserve(item_count);
-        empty_buckets_.reserve(item_count);
-
-        for (std::size_t i = 0; i < item_count; ++i) {
-            BucketHot hot;
-            BucketCold cold;
-            hot.main = static_cast<EdgeId>(i);
-            hot.prob = clamp01(prob[i]);
-            hot.alias = kInvalidEdge;
-            hot.alias_mass = 0.0;
-            if (alias[i] != i && (1.0 - hot.prob) > kEps) {
-                hot.alias = static_cast<EdgeId>(alias[i]);
-                hot.alias_mass = clamp01(1.0 - hot.prob);
-            }
-            hot_.push_back(hot);
-            cold_.push_back(cold);
-            const BucketIndex bucket_index = to_bucket_index(hot_.size() - 1);
-
-            attach_main(hot.main, bucket_index);
-            if (hot.alias != kInvalidEdge) {
-                attach_alias(hot.alias, bucket_index);
-            }
-            update_frontier_state(bucket_index);
-        }
-
-        S_tot_ = std::accumulate(
-            hot_.begin(),
-            hot_.end(),
-            0.0,
-            [](double acc, const BucketHot& bucket) {
-                return acc + bucket.prob + bucket.alias_mass;
-            });
-        total_delta_ = 0.0;
-
-        if (auto_retry_) {
-            const std::size_t active = active_buckets_.size();
-            const int guess = static_cast<int>(std::ceil(std::log2(static_cast<double>(std::max<std::size_t>(1, active)))));
-            max_retries_ = std::max(1, guess);
-        }
-    }
-
-    void clear_state(bool reset_counters = true) {
+        total_weight_ = total;
         hot_.clear();
         cold_.clear();
         active_buckets_.clear();
         empty_buckets_.clear();
-        spare_any_.clear();
-        spare_by_main_pool_.clear();
-        spare_by_main_free_.clear();
-        spare_by_main_head_.clear();
-        alias_resid_pool_.clear();
-        alias_resid_free_.clear();
-        alias_resid_head_.clear();
-        main_no_alias_pool_.clear();
-        main_no_alias_free_.clear();
-        main_no_alias_head_.clear();
-        slot_pool_.clear();
-        slot_free_.clear();
-        slot_head_.clear();
-        slot_count_.clear();
-        weights_.clear();
-        total_weight_ = 0.0;
-        total_base_ = 0.0;
-        bucket_unit_ = 1.0;
-        total_delta_ = 0.0;
-        S_tot_ = 0.0;
-        if (reset_counters) {
-            attempt_counters_ = 0;
-            success_counters_ = 0;
-            reject_counters_ = 0;
+        free_alias_buckets_.clear();
+        for (auto& index : indices_) {
+            index.heads.assign(weights.size(), kNoPosition);
+            index.nodes.clear();
+            index.free_nodes.clear();
         }
-    }
-
-    void ensure_capacity(std::size_t size) {
-        if (slot_head_.size() < size) {
-            slot_head_.resize(size, kInvalidItemPos);
-        }
-        if (slot_count_.size() < size) {
-            slot_count_.resize(size, 0);
-        }
-        if (spare_by_main_head_.size() < size) {
-            spare_by_main_head_.resize(size, kInvalidItemPos);
-        }
-        if (alias_resid_head_.size() < size) {
-            alias_resid_head_.resize(size, kInvalidItemPos);
-        }
-        if (main_no_alias_head_.size() < size) {
-            main_no_alias_head_.resize(size, kInvalidItemPos);
-        }
-    }
-
-    void attach_main(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        ensure_capacity(static_cast<std::size_t>(item) + 1);
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.pos_in_item_main != -1) {
-            return;
-        }
-        const ItemPos node_id = allocate_slot_node();
-        SlotNode& node = slot_pool_[static_cast<std::size_t>(node_id)];
-        node.bucket = bucket_index;
-        node.kind = SlotKind::Main;
-        attach_slot(item, node_id);
-        cold.pos_in_item_main = node_id;
-    }
-
-    void detach_main(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        const int pos = cold.pos_in_item_main;
-        if (pos < 0) {
-            return;
-        }
-        detach_slot(item, static_cast<ItemPos>(pos));
-        cold.pos_in_item_main = -1;
-    }
-
-    void attach_alias(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        ensure_capacity(static_cast<std::size_t>(item) + 1);
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.pos_in_item_alias != -1) {
-            return;
-        }
-        const ItemPos node_id = allocate_slot_node();
-        SlotNode& node = slot_pool_[static_cast<std::size_t>(node_id)];
-        node.bucket = bucket_index;
-        node.kind = SlotKind::Alias;
-        attach_slot(item, node_id);
-        cold.pos_in_item_alias = node_id;
-    }
-
-    void detach_alias(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        const int pos = cold.pos_in_item_alias;
-        if (pos < 0) {
-            return;
-        }
-        detach_slot(item, static_cast<ItemPos>(pos));
-        cold.pos_in_item_alias = -1;
-    }
-
-    void clear_main_slot(BucketIndex bucket_index) {
-        BucketHot& hot = hot_[to_index(bucket_index)];
-        const EdgeId item = hot.main;
-        if (item == kInvalidEdge) {
-            return;
-        }
-        unmark_spare(bucket_index);
-        erase_from_alias_resid(item, bucket_index);
-        erase_from_main_no_alias(item, bucket_index);
-        detach_main(item, bucket_index);
-        hot.main = kInvalidEdge;
-    }
-
-    void clear_alias_slot(BucketIndex bucket_index) {
-        BucketHot& hot = hot_[to_index(bucket_index)];
-        const EdgeId item = hot.alias;
-        if (item == kInvalidEdge) {
-            return;
-        }
-        detach_alias(item, bucket_index);
-        hot.alias = kInvalidEdge;
-    }
-
-    static bool is_spare_candidate(const BucketHot& bucket) {
-        return bucket.main != kInvalidEdge && bucket.alias == kInvalidEdge && bucket.prob > kEps && bucket_residual(bucket) > kEps;
-    }
-
-    static bool has_alias_residual(const BucketHot& bucket) {
-        return bucket.main != kInvalidEdge && bucket.alias != kInvalidEdge && bucket_residual(bucket) > kEps;
-    }
-
-    void mark_spare(BucketIndex bucket_index) {
-        BucketHot& hot = hot_[to_index(bucket_index)];
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (!is_spare_candidate(hot)) {
-            unmark_spare(bucket_index);
-            return;
-        }
-
-        if (cold.pos_in_spare_any == -1) {
-            cold.pos_in_spare_any = static_cast<ItemPos>(spare_any_.size());
-            spare_any_.push_back(bucket_index);
-        }
-
-        EdgeId main = hot.main;
-        if (main != kInvalidEdge) {
-            ensure_capacity(static_cast<std::size_t>(main) + 1);
-            if (cold.pos_in_spare_by_main == -1) {
-                attach_bucket_list_node(
-                    spare_by_main_pool_,
-                    spare_by_main_head_,
-                    spare_by_main_free_,
-                    main,
-                    bucket_index,
-                    cold.pos_in_spare_by_main);
+        bucket_unit_ = unit;
+        hot_.reserve(weights.size());
+        cold_.reserve(weights.size());
+        active_buckets_.reserve(weights.size());
+        empty_buckets_.reserve(weights.size());
+        if (total.value() <= Mass{0}) {
+            hot_.resize(weights.size());
+            cold_.resize(weights.size());
+            for (std::size_t bucket_index = 0; bucket_index < weights.size(); ++bucket_index) {
+                maintain(static_cast<Position>(bucket_index));
             }
-        }
-    }
-
-    void unmark_spare(BucketIndex bucket_index) {
-        BucketHot& hot = hot_[to_index(bucket_index)];
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.pos_in_spare_any != -1) {
-            const int pos = cold.pos_in_spare_any;
-            if (!spare_any_.empty() && pos >= 0 && static_cast<std::size_t>(pos) < spare_any_.size()) {
-                const BucketIndex last = spare_any_.back();
-                spare_any_[pos] = last;
-                cold_[to_index(last)].pos_in_spare_any = static_cast<ItemPos>(pos);
-                spare_any_.pop_back();
-            }
-            cold.pos_in_spare_any = -1;
-        }
-        if (cold.pos_in_spare_by_main != -1) {
-            const EdgeId main = hot.main;
-            if (main != kInvalidEdge) {
-                detach_bucket_list_node(
-                    spare_by_main_pool_,
-                    spare_by_main_head_,
-                    spare_by_main_free_,
-                    main,
-                    cold.pos_in_spare_by_main);
-            }
-        }
-    }
-
-    void add_to_active(BucketIndex bucket_index) {
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.active_pos != kInvalidIndex) {
             return;
         }
-        cold.active_pos = static_cast<PosIndex>(active_buckets_.size());
-        active_buckets_.push_back(bucket_index);
-    }
-
-    void erase_from_active(BucketIndex bucket_index) {
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.active_pos == kInvalidIndex) {
-            return;
+        std::vector<Mass> scaled(weights.size());
+        std::vector<Position> small;
+        std::vector<Position> large;
+        for (std::size_t item = 0; item < weights.size(); ++item) {
+            scaled[item] = static_cast<Mass>(weights[item]) / bucket_unit_;
+            (scaled[item] < Mass{1} ? small : large).push_back(static_cast<Position>(item));
+            hot_.push_back(BucketHot{static_cast<EdgeId>(item), kInvalidEdge, Mass{1}, Mass{0}});
+            cold_.push_back(BucketCold{});
         }
-        const std::size_t pos = cold.active_pos;
-        if (!active_buckets_.empty() && pos < active_buckets_.size()) {
-            const BucketIndex last = active_buckets_.back();
-            active_buckets_[pos] = last;
-            cold_[to_index(last)].active_pos = static_cast<PosIndex>(pos);
-            active_buckets_.pop_back();
+        while (!small.empty() && !large.empty()) {
+            const Position small_item = small.back();
+            small.pop_back();
+            const Position large_item = large.back();
+            large.pop_back();
+            hot_[small_item].prob = std::clamp(scaled[small_item], Mass{0}, Mass{1});
+            hot_[small_item].alias = large_item;
+            hot_[small_item].alias_mass = Mass{1} - hot_[small_item].prob;
+            scaled[large_item] -= hot_[small_item].alias_mass;
+            (scaled[large_item] < Mass{1} ? small : large).push_back(large_item);
         }
-        cold.active_pos = kInvalidIndex;
-    }
-
-    void add_to_alias_resid(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        ensure_capacity(static_cast<std::size_t>(item) + 1);
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.alias_resid_pos != kInvalidItemPos) {
-            return;
-        }
-        attach_bucket_list_node(
-            alias_resid_pool_,
-            alias_resid_head_,
-            alias_resid_free_,
-            item,
-            bucket_index,
-            cold.alias_resid_pos);
-    }
-
-    void erase_from_alias_resid(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.alias_resid_pos == kInvalidItemPos) {
-            return;
-        }
-        detach_bucket_list_node(
-            alias_resid_pool_,
-            alias_resid_head_,
-            alias_resid_free_,
-            item,
-            cold.alias_resid_pos);
-    }
-
-    void add_to_main_no_alias(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        ensure_capacity(static_cast<std::size_t>(item) + 1);
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.main_no_alias_pos != kInvalidItemPos) {
-            return;
-        }
-        attach_bucket_list_node(
-            main_no_alias_pool_,
-            main_no_alias_head_,
-            main_no_alias_free_,
-            item,
-            bucket_index,
-            cold.main_no_alias_pos);
-    }
-
-    void erase_from_main_no_alias(EdgeId item, BucketIndex bucket_index) {
-        if (item == kInvalidEdge) {
-            return;
-        }
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.main_no_alias_pos == kInvalidItemPos) {
-            return;
-        }
-        detach_bucket_list_node(
-            main_no_alias_pool_,
-            main_no_alias_head_,
-            main_no_alias_free_,
-            item,
-            cold.main_no_alias_pos);
-    }
-
-    void add_to_empty(BucketIndex bucket_index) {
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.empty_pos != kInvalidIndex) {
-            return;
-        }
-        cold.empty_pos = static_cast<PosIndex>(empty_buckets_.size());
-        empty_buckets_.push_back(bucket_index);
-    }
-
-    void erase_from_empty(BucketIndex bucket_index) {
-        BucketCold& cold = cold_[to_index(bucket_index)];
-        if (cold.empty_pos == kInvalidIndex) {
-            return;
-        }
-        const std::size_t pos = cold.empty_pos;
-        if (!empty_buckets_.empty() && pos < empty_buckets_.size()) {
-            const BucketIndex last = empty_buckets_.back();
-            empty_buckets_[pos] = last;
-            cold_[to_index(last)].empty_pos = static_cast<PosIndex>(pos);
-            empty_buckets_.pop_back();
-        }
-        cold.empty_pos = kInvalidIndex;
-    }
-
-    void update_frontier_state(BucketIndex bucket_index) {
-        BucketHot& hot = hot_[to_index(bucket_index)];
-        const double sum_prob = hot.prob + hot.alias_mass;
-
-        const bool empty = sum_prob <= kEps;
-        if (empty) {
-            unmark_spare(bucket_index);
-            erase_from_active(bucket_index);
-
-            clear_main_slot(bucket_index);
-            clear_alias_slot(bucket_index);
-            hot.alias_mass = 0.0;
-            hot.prob = 0.0;
-            add_to_empty(bucket_index);
-            return;
-        }
-
-        erase_from_empty(bucket_index);
-
-        if (is_spare_candidate(hot)) {
-            mark_spare(bucket_index);
-        } else {
-            unmark_spare(bucket_index);
-        }
-
-        if (has_alias_residual(hot)) {
-            add_to_alias_resid(hot.main, bucket_index);
-        } else {
-            erase_from_alias_resid(hot.main, bucket_index);
-        }
-
-        // Track main-only residual buckets (main valid, no alias, residual>0).
-        const double residual = bucket_residual(hot);
-        if (hot.main != kInvalidEdge && hot.alias == kInvalidEdge && residual > kEps && hot.prob > kEps) {
-            add_to_main_no_alias(hot.main, bucket_index);
-        } else {
-            erase_from_main_no_alias(hot.main, bucket_index);
-        }
-
-        if (sum_prob > kEps) {
-            add_to_active(bucket_index);
-        } else {
-            erase_from_active(bucket_index);
-        }
-    }
-
-    BucketIndex acquire_empty_bucket() {
-        while (!empty_buckets_.empty()) {
-            const BucketIndex bucket_index = empty_buckets_.back();
-            empty_buckets_.pop_back();
-            BucketHot& hot = hot_[to_index(bucket_index)];
-            BucketCold& cold = cold_[to_index(bucket_index)];
-            cold.empty_pos = kInvalidIndex;
-            if (hot.prob <= kEps && hot.alias_mass <= kEps) {
-                return bucket_index;
-            }
-            update_frontier_state(bucket_index);
-        }
-
-        hot_.push_back(BucketHot{});
-        cold_.push_back(BucketCold{});
-        return to_bucket_index(hot_.size() - 1);
-    }
-
-    BucketIndex acquire_spare_for_main(EdgeId item) {
-        if (item == kInvalidEdge || static_cast<std::size_t>(item) >= spare_by_main_head_.size()) {
-            return kInvalidIndex;
-        }
-        ItemPos node_id = spare_by_main_head_[item];
-        while (node_id != kInvalidItemPos) {
-            const BucketListNode node = spare_by_main_pool_[static_cast<std::size_t>(node_id)];
-            node_id = node.next;
-            const BucketIndex bucket_index = node.bucket;
-            const BucketHot& hot = hot_[to_index(bucket_index)];
-            if (!is_spare_candidate(hot) || hot.main != item) {
-                unmark_spare(bucket_index);
-                update_frontier_state(bucket_index);
-                node_id = spare_by_main_head_[item];
-                continue;
-            }
-            unmark_spare(bucket_index);
-            return bucket_index;
-        }
-        return kInvalidIndex;
-    }
-
-    BucketIndex acquire_spare_any() {
-        while (!spare_any_.empty()) {
-            const BucketIndex bucket_index = spare_any_.back();
-            const BucketHot& hot = hot_[to_index(bucket_index)];
-            if (!is_spare_candidate(hot)) {
-                unmark_spare(bucket_index);
-                update_frontier_state(bucket_index);
-                continue;
-            }
-            unmark_spare(bucket_index);
-            return bucket_index;
-        }
-        return kInvalidIndex;
-    }
-
-    double fill_alias_slots(EdgeId item, double mass) {
-        if (mass <= kEps || static_cast<std::size_t>(item) >= slot_head_.size()) {
-            return mass;
-        }
-        ItemPos node_id = slot_head_[item];
-        while (node_id != kInvalidItemPos && mass > kEps) {
-            const SlotNode node = slot_pool_[static_cast<std::size_t>(node_id)];
-            node_id = node.next;
-            if (node.kind != SlotKind::Alias) {
-                continue;
-            }
-            BucketHot& hot = hot_[to_index(node.bucket)];
-            const double residual = bucket_residual(hot);
-            if (hot.alias != item || residual <= kEps) {
-                continue;
-            }
-            const double take = std::min(mass, residual);
-            hot.alias_mass += take;
-            hot.alias_mass = clamp01(hot.alias_mass);
-            S_tot_ += take;
-            mass -= take;
-            update_frontier_state(node.bucket);
-        }
-        return mass;
-    }
-
-    double fill_main_slots(EdgeId item, double mass) {
-        if (mass <= kEps) {
-            return mass;
-        }
-
-        // Step 2: use buckets where main=item, alias exists, residual>0.
-        if (static_cast<std::size_t>(item) < alias_resid_head_.size()) {
-            ItemPos node_id = alias_resid_head_[item];
-            while (node_id != kInvalidItemPos && mass > kEps) {
-                const BucketListNode node = alias_resid_pool_[static_cast<std::size_t>(node_id)];
-                node_id = node.next;
-                const BucketIndex bucket_index = node.bucket;
-                BucketHot& hot = hot_[to_index(bucket_index)];
-                if (!has_alias_residual(hot)) {
-                    update_frontier_state(bucket_index);
-                    node_id = alias_resid_head_[item];
-                    continue;
-                }
-
-                const double residual = bucket_residual(hot);
-                const double take = std::min(mass, residual);
-                hot.prob += take;
-                hot.prob = clamp01(hot.prob);
-                S_tot_ += take;
-                mass -= take;
-                update_frontier_state(bucket_index);
-            }
-        }
-
-        if (mass <= kEps) {
-            return mass;
-        }
-
-        // Step 3: use buckets where main=item, no alias, residual>0 (tracked list).
-        if (static_cast<std::size_t>(item) < main_no_alias_head_.size()) {
-            ItemPos node_id = main_no_alias_head_[item];
-            while (node_id != kInvalidItemPos && mass > kEps) {
-                const BucketListNode node = main_no_alias_pool_[static_cast<std::size_t>(node_id)];
-                node_id = node.next;
-                const BucketIndex bucket_index = node.bucket;
-                BucketHot& hot = hot_[to_index(bucket_index)];
-                if (!(hot.main != kInvalidEdge && hot.alias == kInvalidEdge && bucket_residual(hot) > kEps)) {
-                    update_frontier_state(bucket_index);
-                    node_id = main_no_alias_head_[item];
-                    continue;
-                }
-                const double residual = bucket_residual(hot);
-                const double take = std::min(mass, residual);
-                hot.prob += take;
-                hot.prob = clamp01(hot.prob);
-                S_tot_ += take;
-                mass -= take;
-                update_frontier_state(bucket_index);
-            }
-        }
-
-        if (mass <= kEps) {
-            return mass;
-        }
-
-        // Fallback: use spare_for_main if still available.
-        while (mass > kEps) {
-            const BucketIndex bucket_index = acquire_spare_for_main(item);
-            if (bucket_index == kInvalidIndex) {
-                break;
-            }
-            BucketHot& hot = hot_[to_index(bucket_index)];
-            const double residual = bucket_residual(hot);
-            const double take = std::min(mass, residual);
-            hot.prob += take;
-            hot.prob = clamp01(hot.prob);
-            S_tot_ += take;
-            mass -= take;
-            update_frontier_state(bucket_index);
-        }
-        return mass;
-    }
-
-    double fill_spare_alias_slots(EdgeId item, double mass) {
-        while (mass > kEps) {
-            const BucketIndex bucket_index = acquire_spare_any();
-            if (bucket_index == kInvalidIndex) {
-                break;
-            }
-            BucketHot& hot = hot_[to_index(bucket_index)];
-            const double residual = bucket_residual(hot);
-            const double take = std::min(mass, residual);
-            hot.alias = item;
-            attach_alias(item, bucket_index);
-            hot.alias_mass += take;
-            hot.alias_mass = clamp01(hot.alias_mass);
-            S_tot_ += take;
-            mass -= take;
-            update_frontier_state(bucket_index);
-        }
-        return mass;
-    }
-
-    void add_mass(EdgeId item, double mass) {
-        double remaining = mass;
-        remaining = fill_alias_slots(item, remaining);
-        remaining = fill_main_slots(item, remaining);
-        remaining = fill_spare_alias_slots(item, remaining);
-
-        while (remaining > kEps) {
-            const BucketIndex bucket_index = acquire_empty_bucket();
-            BucketHot& hot = hot_[to_index(bucket_index)];
-            const double take = std::min(remaining, 1.0);
-            hot.main = item;
-            hot.prob = take;
-            hot.alias = kInvalidEdge;
-            hot.alias_mass = 0.0;
-            attach_main(item, bucket_index);
-            S_tot_ += take;
-            remaining -= take;
-            update_frontier_state(bucket_index);
-        }
-    }
-
-    double remove_alias_mass(EdgeId item, double mass) {
-        if (mass <= kEps || static_cast<std::size_t>(item) >= slot_head_.size()) {
-            return mass;
-        }
-        ItemPos node_id = slot_head_[item];
-        while (node_id != kInvalidItemPos && mass > kEps) {
-            const SlotNode node = slot_pool_[static_cast<std::size_t>(node_id)];
-            node_id = node.next;
-            if (node.kind != SlotKind::Alias) {
-                continue;
-            }
-            BucketHot& hot = hot_[to_index(node.bucket)];
-            if (hot.alias != item || hot.alias_mass <= kEps) {
-                continue;
-            }
-            const double take = std::min(hot.alias_mass, mass);
-            hot.alias_mass -= take;
-            hot.alias_mass = clamp01(hot.alias_mass);
-            S_tot_ -= take;
-            mass -= take;
-            if (hot.alias_mass <= kEps) {
-                clear_alias_slot(node.bucket);
-            }
-            update_frontier_state(node.bucket);
-        }
-        return mass;
-    }
-
-    double remove_main_mass(EdgeId item, double mass) {
-        if (mass <= kEps || static_cast<std::size_t>(item) >= slot_head_.size()) {
-            return mass;
-        }
-        ItemPos node_id = slot_head_[item];
-        while (node_id != kInvalidItemPos && mass > kEps) {
-            const SlotNode node = slot_pool_[static_cast<std::size_t>(node_id)];
-            node_id = node.next;
-            if (node.kind != SlotKind::Main) {
-                continue;
-            }
-            BucketHot& hot = hot_[to_index(node.bucket)];
-            if (hot.prob <= kEps) {
-                continue;
-            }
-            const double take = std::min(hot.prob, mass);
-            hot.prob -= take;
-            hot.prob = clamp01(hot.prob);
-            S_tot_ -= take;
-            mass -= take;
-            if (hot.prob <= kEps) {
-                clear_main_slot(node.bucket);
-            }
-            update_frontier_state(node.bucket);
-        }
-        return mass;
-    }
-
-    void remove_mass(EdgeId item, double mass) {
-        double remaining = remove_alias_mass(item, mass);
-        remaining = remove_main_mass(item, remaining);
-        if (remaining > kEps) {
-            S_tot_ -= remaining;
-            if (S_tot_ < 0.0) {
-                S_tot_ = 0.0;
-            }
+        for (std::size_t bucket_index = 0; bucket_index < hot_.size(); ++bucket_index) {
+            const auto& bucket = hot_[bucket_index];
+            if (bucket.prob > Mass{0}) track_portion(bucket.main, Mass{0}, bucket.prob);
+            if (bucket.alias_mass > Mass{0}) track_portion(bucket.alias, Mass{0}, bucket.alias_mass);
+            maintain(static_cast<Position>(bucket_index));
         }
     }
 };
+
+using DynamicAliasSampler = BasicDynamicAliasSampler<DynamicAliasDefaultRng>;
+using InjectableDynamicAliasSampler = BasicDynamicAliasSampler<RngAdapter>;

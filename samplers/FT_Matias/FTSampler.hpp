@@ -31,16 +31,21 @@ public:
     }
 
     EdgeId sample() override {
+        return collect_counters_ ? sample_impl<true>() : sample_impl<false>();
+    }
+
+    template <bool CollectCounters>
+    EdgeId sample_impl() {
         if (root_ == kInvalidNode || total_weight_ <= 0.0) {
             return kInvalidEdge;
         }
-        ++counters_.attempts;
+        if constexpr (CollectCounters) ++counters_.attempts;
         const double target = Random::uniform_close_open() * total_weight_;
         const EdgeId result = sample_node(root_, target);
         if (result != kInvalidEdge) {
-            ++counters_.successes;
+            if constexpr (CollectCounters) ++counters_.successes;
         } else {
-            ++counters_.rejects;
+            if constexpr (CollectCounters) ++counters_.rejects;
         }
         return result;
     }
@@ -48,8 +53,8 @@ public:
     void update_weight(EdgeId edge, Probability weight) override {
         if (edge >= weights_.size()) return;
         const Probability next = sanitize(weight);
+        if (next == weights_[edge]) return;
         const Probability delta = next - weights_[edge];
-        if (std::abs(delta) <= kEps) return;
         weights_[edge] = next;
         total_weight_ += delta;
         update_node(root_, edge, delta);
@@ -74,7 +79,6 @@ private:
     };
 
     static constexpr EdgeId kInvalidNode = std::numeric_limits<EdgeId>::max();
-    static constexpr double kEps = 1e-12;
     static constexpr int kFanout = 8;
     static constexpr int kLeafBlock = 16;
 

@@ -56,20 +56,11 @@ struct SeedPair {
     std::uint64_t sim_seed{0};
 };
 
-constexpr std::size_t kStopReasonCount = 7;
+constexpr std::size_t kStopReasonCount = static_cast<std::size_t>(StopReason::Error) + 1;
 
 // Map StopReason to a dense index for counters.
 inline std::size_t stop_reason_index(StopReason reason) {
-    switch (reason) {
-        case StopReason::ZeroRate: return 0;
-        case StopReason::MaxSteps: return 1;
-        case StopReason::WeakRate: return 2;
-        case StopReason::SamplerDrained: return 3;
-        case StopReason::Stable: return 4;
-        case StopReason::Error: return 5;
-        case StopReason::None:
-        default: return 6;
-    }
+    return static_cast<std::size_t>(reason);
 }
 
 // Compute normalized strategy ratios from absolute counts.
@@ -110,6 +101,7 @@ enum class AbsorbClass {
 };
 
 struct RunRecord {
+    DaDiagnostics diagnostics;
     std::size_t run_index{0};
     std::uint64_t init_seed{0};
     std::uint64_t sim_seed{0};
@@ -127,6 +119,21 @@ struct RunRecord {
     double sampling_time{0.0};
     double update_time{0.0};
     double runtime{0.0};
+    double cpu_sample_time{0.0};
+    double cpu_update_time{0.0};
+    double cpu_total_time{0.0};
+    double cpu_loop_time{0.0};
+    bool cpu_timing_enabled{true};
+    bool event_timing_enabled{false};
+    bool sampler_counters{false};
+    bool invariants{false};
+    std::string rng_protocol;
+    std::uint64_t dynamics_seed{0};
+    std::string initial_state_hash;
+    std::string initial_rates_hash;
+    std::string final_state_hash;
+    std::string final_rates_hash;
+    egt::Workload workload;
     std::vector<double> strategy_ratios;
 };
 
@@ -158,6 +165,16 @@ struct BackendSummary {
     SeriesStats sampling_time;
     SeriesStats update_time;
     SeriesStats runtime;
+    worker_cpu::Statistics cpu_sample_time;
+    worker_cpu::Statistics cpu_update_time;
+    worker_cpu::Statistics cpu_total_time;
+    worker_cpu::Statistics cpu_loop_time;
+    bool cpu_timing_enabled{true};
+    bool event_timing_enabled{false};
+    bool sampler_counters{false};
+    bool invariants{false};
+    std::string rng_protocol;
+    std::array<double, egt::kWorkloadFields.size()> workload_means{};
     std::vector<double> avg_strategy_share;
     std::vector<std::size_t> stop_reason_counts;
 };
@@ -292,12 +309,13 @@ int backend_id(SamplerBackend backend) {
 }
 
 // Deterministically derive init/sim seeds for a backend/run pairing.
-SeedPair derive_seeds(std::uint64_t base_seed, std::size_t run_index, int backend_id) {
+SeedPair derive_seeds(std::uint64_t base_seed, std::size_t run_index, int backend_id, bool independent) {
     const std::uint64_t run_component = static_cast<std::uint64_t>(run_index + 1);
     const std::uint64_t backend_component = static_cast<std::uint64_t>(backend_id + 1);
 
     const std::uint64_t init_mix = base_seed ^ (0x9e3779b97f4a7c15ull * run_component);
-    const std::uint64_t sim_mix = base_seed ^ (0xbf58476d1ce4e5b9ull * run_component) ^ (0x94d049bb133111ebull * backend_component);
+    const std::uint64_t sim_mix = base_seed ^ (0xbf58476d1ce4e5b9ull * run_component)
+                                ^ (independent ? 0 : 0x94d049bb133111ebull * backend_component);
 
     SeedPair seeds;
     seeds.init_seed = splitmix64(init_mix);
@@ -434,6 +452,10 @@ SeriesStats summarize_series(const std::vector<double>& data) {
     if (data.empty()) {
         return stats;
     }
+    if (std::any_of(data.begin(), data.end(), [](double value) { return !std::isfinite(value); })) {
+        stats.mean = stats.median = stats.stddev = std::numeric_limits<double>::quiet_NaN();
+        return stats;
+    }
     const double n = static_cast<double>(data.size());
     stats.mean = std::accumulate(data.begin(), data.end(), 0.0) / n;
 
@@ -566,7 +588,8 @@ RunRecord execute_run(std::size_t run_index,
     config.stop_log_path.clear();
     config.profile.enabled = false;
 
-    const SeedPair seeds = derive_seeds(options.base_seed, run_index, backend_id(backend));
+    const SeedPair seeds = derive_seeds(options.base_seed, run_index, backend_id(backend), config.egt_rng_mode == "independent");
+    config.egt_stream_seed = seeds.sim_seed;
     config.rng_seed = static_cast<std::uint32_t>(seeds.init_seed & 0xffffffffu);
     config.graph_seed = seeds.init_seed;
     Random::seed(static_cast<std::uint32_t>(seeds.sim_seed & 0xffffffffu));
@@ -598,8 +621,22 @@ RunRecord execute_run(std::size_t run_index,
     state.initialize_cache();
     stats.set_beta_effective(state.sigma_beta());
 
+    auto fingerprints = [&state]() {
+        egt::Fingerprint strategies;
+        egt::Fingerprint rates;
+        for (NodeId node = 0; node < state.graph().node_count(); ++node) {
+            strategies.add(static_cast<std::uint64_t>(state.graph().strategy(node)));
+        }
+        for (double rate : state.edge_rates()) {
+            rates.add_double(rate);
+        }
+        return std::make_pair(strategies.str(), rates.str());
+    };
+    const auto initial_fingerprints = fingerprints();
+
     FenwickSampler fenwick;
     DynamicAliasSampler alias;
+    DaDiagnostics diagnostics;
     proposal_array::ProposalArraySampler pa_sampler;
     proposal_array::ProposalArrayStarSampler pa_star_sampler;
     bus_zhang::BucketSampler bus_sampler;
@@ -616,8 +653,9 @@ RunRecord execute_run(std::size_t run_index,
                 sampler = &fenwick;
                 break;
             case SamplerBackend::DynamicAlias:
-                alias.set_rng(RngAdapter{&Random::uniform_index, &Random::uniform_close_open});
-                alias.set_max_retries(config.alias_max_retries);
+                if (config.da_diagnostics) {
+                    alias.set_diagnostics(&diagnostics);
+                }
                 alias.build(state.edge_rates());
                 sampler = &alias;
                 break;
@@ -643,10 +681,12 @@ RunRecord execute_run(std::size_t run_index,
                 break;
         }
 
+        sampler->set_collect_counters(config.egt_sampler_counters);
         run_event_loop(config, state, *sampler, stats);
     }
 
     RunRecord record;
+    record.diagnostics = diagnostics;
     record.run_index = run_index;
     record.backend = backend;
     record.init_seed = seeds.init_seed;
@@ -665,6 +705,22 @@ RunRecord execute_run(std::size_t run_index,
     record.sampling_time = snapshot.sampling_time_seconds;
     record.update_time = snapshot.update_time_seconds;
     record.runtime = snapshot.runtime_seconds;
+    record.cpu_sample_time = snapshot.cpu_sample_time_seconds;
+    record.cpu_update_time = snapshot.cpu_update_time_seconds;
+    record.cpu_total_time = snapshot.cpu_total_time_seconds;
+    record.cpu_loop_time = snapshot.cpu_loop_time_seconds;
+    record.cpu_timing_enabled = snapshot.cpu_timing_enabled;
+    record.event_timing_enabled = config.egt_event_timing;
+    record.sampler_counters = config.egt_sampler_counters;
+    record.invariants = config.enable_asserts;
+    record.rng_protocol = egt::rng_protocol(config.egt_rng_mode);
+    record.dynamics_seed = config.egt_rng_mode == "independent" ? egt::dynamics_seed(seeds.sim_seed) : 0;
+    record.initial_state_hash = initial_fingerprints.first;
+    record.initial_rates_hash = initial_fingerprints.second;
+    const auto final_fingerprints = fingerprints();
+    record.final_state_hash = final_fingerprints.first;
+    record.final_rates_hash = final_fingerprints.second;
+    record.workload = stats.egt_workload();
     record.strategy_ratios = compute_ratios(snapshot.strategy_histogram, snapshot.node_count);
 
     return record;
@@ -745,6 +801,10 @@ BackendSummary summarize_backend(const std::vector<RunRecord>& runs, SamplerBack
     std::vector<double> sampling_values;
     std::vector<double> update_values;
     std::vector<double> runtime_values;
+    std::vector<double> cpu_sample_values;
+    std::vector<double> cpu_update_values;
+    std::vector<double> cpu_total_values;
+    std::vector<double> cpu_loop_values;
     wall_values.reserve(runs.size());
     attempt_values.reserve(runs.size());
     reject_values.reserve(runs.size());
@@ -758,6 +818,10 @@ BackendSummary summarize_backend(const std::vector<RunRecord>& runs, SamplerBack
     runtime_values.reserve(runs.size());
 
     for (const RunRecord& run : runs) {
+        const auto workload = run.workload.values();
+        for (std::size_t index = 0; index < workload.size(); ++index) {
+            summary.workload_means[index] += static_cast<double>(workload[index]) / static_cast<double>(runs.size());
+        }
         if (run.absorb == AbsorbClass::AllZero) {
             ++summary.count_all0;
         } else if (run.absorb == AbsorbClass::AllOne) {
@@ -778,6 +842,10 @@ BackendSummary summarize_backend(const std::vector<RunRecord>& runs, SamplerBack
         sampling_values.push_back(run.sampling_time);
         update_values.push_back(run.update_time);
         runtime_values.push_back(run.runtime);
+        cpu_sample_values.push_back(run.cpu_sample_time);
+        cpu_update_values.push_back(run.cpu_update_time);
+        cpu_total_values.push_back(run.cpu_total_time);
+        cpu_loop_values.push_back(run.cpu_loop_time);
         const std::size_t idx = stop_reason_index(run.stop_reason);
         if (idx < summary.stop_reason_counts.size()) {
             summary.stop_reason_counts[idx] += 1;
@@ -808,6 +876,15 @@ BackendSummary summarize_backend(const std::vector<RunRecord>& runs, SamplerBack
     summary.sampling_time = summarize_series(sampling_values);
     summary.update_time = summarize_series(update_values);
     summary.runtime = summarize_series(runtime_values);
+    summary.cpu_sample_time = worker_cpu::statistics(cpu_sample_values);
+    summary.cpu_update_time = worker_cpu::statistics(cpu_update_values);
+    summary.cpu_total_time = worker_cpu::statistics(cpu_total_values);
+    summary.cpu_loop_time = worker_cpu::statistics(cpu_loop_values);
+    summary.cpu_timing_enabled = runs.front().cpu_timing_enabled;
+    summary.event_timing_enabled = runs.front().event_timing_enabled;
+    summary.sampler_counters = runs.front().sampler_counters;
+    summary.invariants = runs.front().invariants;
+    summary.rng_protocol = runs.front().rng_protocol;
     if (!summary.avg_strategy_share.empty() && summary.runs > 0) {
         for (double& value : summary.avg_strategy_share) {
             value /= static_cast<double>(summary.runs);
@@ -826,6 +903,8 @@ void write_per_run_csv(std::ofstream& out, const std::vector<RunRecord>& runs) {
             << run.init_seed << ','
             << run.sim_seed << ','
             << backend_name(run.backend) << ','
+            << std::setprecision(17) << run.cpu_total_time << ',' << run.cpu_sample_time << ','
+            << run.cpu_update_time << ',' << run.cpu_loop_time << ',' << (run.cpu_timing_enabled ? 1 : 0) << ',' << std::setprecision(6)
             << (run.update_mode == UpdateMode::KSync ? "ksync" : "async") << ','
             << run.k_sync_events << ','
             << absorb_name(run.absorb) << ','
@@ -839,7 +918,15 @@ void write_per_run_csv(std::ofstream& out, const std::vector<RunRecord>& runs) {
             << run.update_time << ','
             << run.runtime << ','
             << stop_reason_name(run.stop_reason) << ','
-            << format_ratio_vector(run.strategy_ratios) << '\n';
+            << format_ratio_vector(run.strategy_ratios) << ','
+            << run.rng_protocol << ',' << run.dynamics_seed << ','
+            << run.initial_state_hash << ',' << run.initial_rates_hash << ','
+            << run.final_state_hash << ',' << run.final_rates_hash << ','
+            << run.event_timing_enabled << ',' << run.sampler_counters << ',' << run.invariants;
+        for (auto count : run.workload.values()) {
+            out << ',' << count;
+        }
+        out << '\n';
     }
     out.flags(flags);
     out.precision(prec);
@@ -854,6 +941,10 @@ void write_summary_csv(std::ofstream& out, const BackendSummary& summary) {
     };
     out << backend_name(summary.backend) << ','
         << std::fixed << std::setprecision(6)
+        << summary.cpu_loop_time.mean << ',' << summary.cpu_loop_time.stddev << ','
+        << summary.cpu_total_time.mean << ',' << summary.cpu_total_time.stddev << ','
+        << summary.cpu_sample_time.mean << ',' << summary.cpu_sample_time.stddev << ','
+        << summary.cpu_update_time.mean << ',' << summary.cpu_update_time.stddev << ','
         << summary.runtime.mean << ','
         << summary.runtime.stddev << ','
         << summary.sampling_time.mean << ','
@@ -890,7 +981,13 @@ void write_summary_csv(std::ofstream& out, const BackendSummary& summary) {
         reason_stream << stop_reason_name(static_cast<StopReason>(i))
                       << ':' << summary.stop_reason_counts[i];
     }
-    out << reason_stream.str() << '\n';
+    out << reason_stream.str() << ','
+        << (summary.cpu_timing_enabled ? 1 : 0) << ',' << summary.rng_protocol << ','
+        << summary.event_timing_enabled << ',' << summary.sampler_counters << ',' << summary.invariants;
+    for (double count : summary.workload_means) {
+        out << ',' << count;
+    }
+    out << '\n';
     out.flags(flags);
     out.precision(prec);
 }
@@ -960,6 +1057,10 @@ std::cout << "\nBackend: " << backend_name(summary.backend) << '\n';
 
 // Entry point: parse CLI, run requested backends, dump summaries/CSVs.
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--build-info") {
+        da_precision::write_build_info(std::cout);
+        return 0;
+    }
     try {
         std::vector<std::string> original_argv(argv, argv + argc);
         ParsedCLI parsed = parse_repeated_cli(argc, argv);
@@ -1017,7 +1118,14 @@ int main(int argc, char** argv) {
             if (!per_run_csv) {
                 throw std::runtime_error("failed to open per_run_csv: " + per_run_path);
             }
-            per_run_csv << "run,init_seed,sim_seed,backend,update_mode,k_sync,absorb,wall_sec,events,attempts,steps,avg_attempts_per_event,accept_ratio,sampling_time,update_time,runtime,stop_reason,strategy_distribution\n";
+            per_run_csv << "run,init_seed,sim_seed,backend,cpu_total_time,cpu_sample_time,cpu_update_time,cpu_loop_time,cpu_timing_enabled,"
+                        << "update_mode,k_sync,absorb,wall_sec,events,attempts,steps,avg_attempts_per_event,accept_ratio,sampling_time,update_time,runtime,stop_reason,strategy_distribution,"
+                        << "rng_protocol,dynamics_seed,initial_state_hash,initial_rates_hash,final_state_hash,final_rates_hash,"
+                        << "egt_event_timing_enabled,egt_sampler_counters,egt_invariants";
+            for (const char* field : egt::kWorkloadFields) {
+                per_run_csv << ',' << field;
+            }
+            per_run_csv << '\n';
         }
 
         std::ofstream summary_csv;
@@ -1031,16 +1139,38 @@ int main(int argc, char** argv) {
             if (!summary_csv) {
                 throw std::runtime_error("failed to open summary_csv: " + summary_path);
             }
-            summary_csv << "backend,runtime_mean,runtime_std,"
+            summary_csv << "backend,cpu_loop_mean,cpu_loop_std,cpu_total_mean,cpu_total_std,cpu_sample_mean,cpu_sample_std,cpu_update_time_mean,cpu_update_time_std,"
+                        << "runtime_mean,runtime_std,"
                         << "sampling_time_mean,sampling_time_std,"
                         << "update_time_mean,update_time_std,"
                         << "wall_time_mean,wall_time_std,"
                         << "update_mode,k_sync,runs,all0,all1,other,pi_all1,ci_low,ci_high,"
                         << "attempts_mean,attempts_std,accepted_mean,accepted_std,rejects_mean,rejects_std,"
-                        << "events_mean,steps_mean,avg_attempts_mean,accept_ratio_mean,strategy_mean,stop_reason_counts\n";
+                        << "events_mean,steps_mean,avg_attempts_mean,accept_ratio_mean,strategy_mean,stop_reason_counts,"
+                        << "cpu_timing_enabled,rng_protocol,egt_event_timing_enabled,egt_sampler_counters,egt_invariants";
+            for (const char* field : egt::kWorkloadFields) {
+                summary_csv << ',' << field << "_mean";
+            }
+            summary_csv << '\n';
+        }
+
+        std::ofstream diagnostics_csv;
+        if (base_config.da_diagnostics) {
+            const std::string diagnostics_base = !summary_path.empty() ? summary_path
+                                                 : !per_run_path.empty() ? per_run_path
+                                                 : "result/aligned_da_icde27/egt/summary.csv";
+            const std::string diagnostics_path = diagnostics_base + ".da_diagnostics.csv";
+            ensure_parent_dir(diagnostics_path);
+            diagnostics_csv.open(diagnostics_path);
+            if (!diagnostics_csv) {
+                throw std::runtime_error("failed to open DA diagnostics CSV: " + diagnostics_path);
+            }
+            write_da_diagnostics_header(diagnostics_csv);
+            std::cout << "DA diagnostics: " << diagnostics_path << '\n';
         }
 
         std::cout << "Repeated EGT runs\n";
+        std::cout << "  da_diagnostics: " << (base_config.da_diagnostics ? 1 : 0) << '\n';
         const std::size_t effective_workers = std::max<std::size_t>(1, std::min<std::size_t>(parsed.options.workers, parsed.options.runs));
         if (effective_workers < parsed.options.workers) {
             std::cout << "  workers: " << parsed.options.workers << " (capped to " << effective_workers << " by runs)\n";
@@ -1056,6 +1186,12 @@ int main(int argc, char** argv) {
                                       parsed.options,
                                       cached_graph ? &*cached_graph : nullptr);
             const BackendSummary summary = summarize_backend(results, backend, parsed.options.confidence);
+            if (diagnostics_csv.is_open() && backend == SamplerBackend::DynamicAlias) {
+                for (const auto& record : results) {
+                    write_da_diagnostics_row(diagnostics_csv, record.run_index + 1, record.init_seed, record.sim_seed,
+                                             record.diagnostics, record.sampling_time, record.update_time);
+                }
+            }
             print_backend_summary(summary, parsed.options.confidence);
 
             if (per_run_csv.is_open()) {

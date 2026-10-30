@@ -2,14 +2,17 @@
 
 #include <utility>
 #include <vector>
+#include <limits>
 
 #include "commonStructure.h"
+#include "experimentControl.hpp"
 
 // Accumulates lightweight counters; keeps interface trivial for now.
 class StatsCollector {
 public:
     void reset() {
         stats_ = SimulationStats{};
+        workload_ = egt::Workload{};
         stats_.rate_history.clear();
         stats_.strategy_fraction_history.clear();
         stats_.active_count_history.clear();
@@ -48,6 +51,42 @@ public:
 
     void finalize_runtime() {
         stats_.runtime_seconds = stats_.sampling_time_seconds + stats_.update_time_seconds;
+        stats_.cpu_total_time_seconds = stats_.cpu_sample_time_seconds + stats_.cpu_update_time_seconds;
+    }
+
+    void set_cpu_timing_enabled(bool enabled) {
+        stats_.cpu_timing_enabled = enabled;
+        if (!enabled) {
+            stats_.cpu_sample_time_seconds = std::numeric_limits<double>::quiet_NaN();
+            stats_.cpu_update_time_seconds = std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+
+    void set_event_timing_enabled(bool enabled) {
+        if (!enabled) {
+            stats_.sampling_time_seconds = std::numeric_limits<double>::quiet_NaN();
+            stats_.update_time_seconds = std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+
+    egt::Workload& egt_workload() {
+        return workload_;
+    }
+
+    const egt::Workload& egt_workload() const {
+        return workload_;
+    }
+
+    void add_cpu_sampling_time(double seconds) {
+        stats_.cpu_sample_time_seconds += seconds;
+    }
+
+    void set_cpu_loop_time(double seconds) {
+        stats_.cpu_loop_time_seconds = seconds;
+    }
+
+    void add_cpu_update_time(double seconds) {
+        stats_.cpu_update_time_seconds += seconds;
     }
 
     void record_rate(double rate) {
@@ -117,4 +156,5 @@ public:
 
 private:
     SimulationStats stats_{};
+    egt::Workload workload_{};
 };

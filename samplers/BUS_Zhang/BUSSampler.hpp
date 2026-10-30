@@ -31,7 +31,7 @@ public:
         for (std::size_t i = 0; i < weights_.size(); ++i) {
             const double w = weights_[i];
             if (w > 0.0) {
-                elements_.push_back(Element(static_cast<int>(i), static_cast<int>(i), static_cast<float>(w)));
+                elements_.push_back(Element(static_cast<int>(i), static_cast<int>(i), w));
             }
         }
         raw_total_weight_ = std::accumulate(weights_.begin(), weights_.end(), 0.0);
@@ -94,7 +94,7 @@ public:
         if (old > 0.0 && next <= 0.0) {
             bucket_->delete_element(static_cast<int>(edge));
         } else if (old <= 0.0 && next > 0.0) {
-            Element e(static_cast<int>(edge), static_cast<int>(edge), static_cast<float>(next));
+            Element e(static_cast<int>(edge), static_cast<int>(edge), next);
             bucket_->insert_element(e);
         } else if (next > 0.0) {
             bucket_->update_weight(static_cast<int>(edge), static_cast<double>(next));

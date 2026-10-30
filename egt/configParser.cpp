@@ -44,6 +44,7 @@ void apply_kv(SimulationConfig& config, const std::string& key, const std::strin
         }
     } else if (lower_key == "rng_seed" || lower_key == "rng-seed") {
         config.rng_seed = static_cast<std::uint32_t>(std::stoul(value));
+        config.egt_stream_seed = config.rng_seed;
     } else if (lower_key == "graph_type" || lower_key == "graph-type") {
         if (value == "grid") {
             config.graph_type = GraphGenerator::Grid;
@@ -139,6 +140,31 @@ void apply_kv(SimulationConfig& config, const std::string& key, const std::strin
     } else if (lower_key == "profile" || lower_key == "profile_path") {
         config.profile.enabled = true;
         config.profile.profiler_path = value;
+    } else if (lower_key == "da_diagnostics" || lower_key == "da-diagnostics") {
+        config.da_diagnostics = to_bool(value);
+    } else if (lower_key == "cpu_timing" || lower_key == "cpu-timing") {
+        config.cpu_timing = to_bool(value);
+    } else if (lower_key == "egt_event_timing" || lower_key == "egt-event-timing") {
+        config.egt_event_timing = to_bool(value);
+    } else if (lower_key == "egt_sampler_counters" || lower_key == "egt-sampler-counters") {
+        config.egt_sampler_counters = to_bool(value);
+    } else if (lower_key == "egt_invariants" || lower_key == "egt-invariants") {
+        config.enable_asserts = to_bool(value);
+    } else if (lower_key == "egt_rng_mode" || lower_key == "egt-rng-mode") {
+        if (value != "independent" && value != "legacy") {
+            throw std::runtime_error("egt-rng-mode must be independent or legacy");
+        }
+        config.egt_rng_mode = value;
+    } else if (lower_key == "voter_weight_mode" || lower_key == "voter-weight-mode") {
+        config.voter_weight_mode = value;
+    } else if (lower_key == "voter_sample_timing" || lower_key == "voter-sample-timing") {
+        config.voter_sample_timing = value;
+    } else if (lower_key == "voter_workload_mode" || lower_key == "voter-workload-mode") {
+        config.voter_workload_mode = value;
+    } else if (lower_key == "voter_sampler_counters" || lower_key == "voter-sampler-counters") {
+        config.voter_sampler_counters = to_bool(value);
+    } else if (lower_key == "voter_execution_mode" || lower_key == "voter-execution-mode") {
+        config.voter_execution_mode = value;
     } else if (lower_key == "disable_asserts" || lower_key == "enable_asserts") {
         config.enable_asserts = (lower_key == "enable_asserts") ? to_bool(value) : !to_bool(value);
     } else if (lower_key == "update_mode" || lower_key == "update-mode") {
@@ -166,7 +192,7 @@ void apply_kv(SimulationConfig& config, const std::string& key, const std::strin
     } else if (lower_key == "rejection_max_attempts" || lower_key == "rejection-max-attempts") {
         config.rejection_max_attempts = std::max(1, std::stoi(value));
     } else if (lower_key == "alias_max_retries" || lower_key == "alias-max-retries") {
-        config.alias_max_retries = std::max(0, std::stoi(value));
+        throw std::runtime_error("alias_max_retries is no longer supported; DA retries until acceptance");
     } else if (lower_key == "utility_aggregation" || lower_key == "utility-aggregation") {
         if (value == "average") {
             config.utility_aggregation = UtilityAggregation::Average;

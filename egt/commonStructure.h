@@ -130,6 +130,11 @@ struct SimulationStats {
     std::vector<std::size_t> active_count_history;
     double sampling_time_seconds{0.0};
     double update_time_seconds{0.0};
+    double cpu_sample_time_seconds{0.0};
+    double cpu_update_time_seconds{0.0};
+    double cpu_total_time_seconds{0.0};
+    double cpu_loop_time_seconds{0.0};
+    bool cpu_timing_enabled{true};
     std::vector<double> attempt_ratio_history;
     std::vector<std::size_t> strategy_histogram;
     StopReason stop_reason{StopReason::None};

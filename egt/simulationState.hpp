@@ -439,6 +439,14 @@ public:
         return selection_probabilities_[edge];
     }
 
+    std::uint64_t rate_refreshes() const {
+        return rate_refreshes_;
+    }
+
+    std::uint64_t rate_changes() const {
+        return rate_changes_;
+    }
+
     void refresh_edge_activity(EdgeId edge, std::vector<EdgeId>* changed = nullptr) {
         if (edge >= graph_.edge_count()) {
             return;
@@ -448,6 +456,8 @@ public:
         total_rate_ -= old_rate;
 
         const double new_rate = compute_edge_rate(edge);
+        ++rate_refreshes_;
+        rate_changes_ += old_rate != new_rate;
         edge_rates_[edge] = new_rate;
 
         if (new_rate > kRateEps) {
@@ -655,14 +665,14 @@ private:
     void rebuild_all_rates() {
         if (edge_rates_.size() != graph_.edge_count()) {
             edge_rates_.assign(graph_.edge_count(), 0.0);
-        } else {
-            std::fill(edge_rates_.begin(), edge_rates_.end(), 0.0);
         }
         active_edges_.clear();
         active_positions_.assign(graph_.edge_count(), kInvalidEdgePos);
         total_rate_ = 0.0;
         for (EdgeId edge = 0; edge < graph_.edge_count(); ++edge) {
             const double rate = compute_edge_rate(edge);
+            ++rate_refreshes_;
+            rate_changes_ += edge_rates_[edge] != rate;
             edge_rates_[edge] = rate;
             if (rate > kRateEps) {
                 active_positions_[edge] = active_edges_.size();
@@ -726,6 +736,8 @@ private:
     std::vector<double> selection_probabilities_;
 
     std::vector<double> edge_rates_;
+    std::uint64_t rate_refreshes_{0};
+    std::uint64_t rate_changes_{0};
     double total_rate_{0.0};
 
     std::vector<EdgeId> active_edges_;

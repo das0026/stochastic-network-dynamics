@@ -266,25 +266,25 @@ private:
 class LocalUpdater {
 public:
     LocalUpdater(const SimulationConfig& config, SimulationState& state)
-        : config_(config), state_(state) {}
+        : config_(config), state_(state), dynamics_(egt::dynamics_seed(config.egt_stream_seed)) {}
 
     bool maybe_mutation(std::vector<EdgeId>& changed_edges) {
         if (config_.mutation_rate <= 0.0 || state_.graph().node_count() == 0) {
             return false;
         }
-        if (Random::uniform_close_open() >= config_.mutation_rate) {
+        if (uniform_close_open() >= config_.mutation_rate) {
             return false;
         }
         if (state_.strategies().strategy_count() <= 1) {
             return false;
         }
-        const NodeId node = static_cast<NodeId>(Random::uniform_index(state_.graph().node_count()));
+        const NodeId node = static_cast<NodeId>(uniform_index(state_.graph().node_count()));
         const StrategyId current = state_.graph().strategy(node);
         const std::size_t strat_count = state_.strategies().strategy_count();
         StrategyId candidate = current;
         std::size_t attempts = 0;
         while (candidate == current && attempts < strat_count) {
-            candidate = static_cast<StrategyId>(Random::uniform_index(strat_count));
+            candidate = static_cast<StrategyId>(uniform_index(strat_count));
             ++attempts;
         }
         if (candidate == current) {
@@ -298,13 +298,13 @@ public:
         if (config_.weight_perturb_prob <= 0.0 || state_.graph().edge_count() == 0) {
             return false;
         }
-        if (Random::uniform_close_open() >= config_.weight_perturb_prob) {
+        if (uniform_close_open() >= config_.weight_perturb_prob) {
             return false;
         }
-        const EdgeId edge = static_cast<EdgeId>(Random::uniform_index(state_.graph().edge_count()));
+        const EdgeId edge = static_cast<EdgeId>(uniform_index(state_.graph().edge_count()));
         const double current = state_.graph().edge_weight(edge);
         const double scale = config_.weight_perturb_scale;
-        const double delta = (Random::uniform_close_open() * 2.0 - 1.0) * scale;
+        const double delta = (uniform_close_open() * 2.0 - 1.0) * scale;
         const double new_weight = std::max(0.0, current * (1.0 + delta));
         const bool needs_rebuild = state_.update_edge_weight(edge, new_weight);
         if (!needs_rebuild) {
@@ -314,18 +314,33 @@ public:
     }
 
 private:
+    double uniform_close_open() {
+        return config_.egt_rng_mode == "legacy" ? Random::uniform_close_open() : dynamics_.uniform_close_open();
+    }
+
+    std::size_t uniform_index(std::size_t bound) {
+        return config_.egt_rng_mode == "legacy" ? Random::uniform_index(bound) : dynamics_.uniform_index(bound);
+    }
+
     const SimulationConfig& config_;
     SimulationState& state_;
+    egt::RandomStream dynamics_;
 };
 
 } // namespace
 
 void run_event_loop_naive(const SimulationConfig& config, SimulationState& state, StatsCollector& stats) {
+    stats.set_cpu_timing_enabled(config.cpu_timing);
+    stats.set_event_timing_enabled(config.egt_event_timing);
+    auto& workload = stats.egt_workload();
+    const auto initial_refreshes = state.rate_refreshes();
+    const auto initial_changes = state.rate_changes();
     using clock = std::chrono::steady_clock;
     auto to_seconds = [](const clock::time_point& start, const clock::time_point& end) {
         return std::chrono::duration<double>(end - start).count();
     };
 
+    const double cpu_loop_start = worker_cpu::seconds();
     const auto start_time = clock::now();
     const std::uint64_t max_steps = config.max_steps;
     const std::size_t desired_batch = std::max<std::size_t>(1, config.update_mode == UpdateMode::KSync
@@ -339,6 +354,7 @@ void run_event_loop_naive(const SimulationConfig& config, SimulationState& state
     auto ensure_invariants = [&]() {
         if (config.enable_asserts) {
             state.assert_invariants();
+            ++workload.invariant_checks;
         }
     };
     ensure_invariants();
@@ -415,9 +431,15 @@ void run_event_loop_naive(const SimulationConfig& config, SimulationState& state
         std::size_t attempts = 0;
 
         while (successes < desired_batch && attempts < attempt_limit) {
-            const auto sample_start = clock::now();
+            const double cpu_sample_start = worker_cpu::read(config.cpu_timing);
+            const auto sample_start = config.egt_event_timing ? clock::now() : clock::time_point{};
+            ++workload.sample_calls;
             SampleResult sample = sample_edge(config, state);
-            const auto sample_end = clock::now();
+            const auto sample_end = config.egt_event_timing ? clock::now() : clock::time_point{};
+            const double cpu_sample_end = worker_cpu::read(config.cpu_timing);
+            const auto update_start = config.egt_event_timing && config.cpu_timing ? clock::now() : sample_end;
+            workload.event_clock_reads += config.egt_event_timing ? 2 + static_cast<unsigned>(config.cpu_timing) : 0;
+            stats.add_cpu_sampling_time(cpu_sample_end - cpu_sample_start);
             stats.add_sampling_time(to_seconds(sample_start, sample_end));
             if (!sample.valid) {
                 stop_reason = StopReason::SamplerDrained;
@@ -451,12 +473,16 @@ void run_event_loop_naive(const SimulationConfig& config, SimulationState& state
             state.strategies().set(sample.source, target_strategy);
             state.on_strategy_adopted(sample.source, source_strategy, target_strategy, nullptr, false);
 
-            const auto update_end = clock::now();
-            stats.add_update_time(to_seconds(sample_end, update_end));
+            const auto update_end = config.egt_event_timing ? clock::now() : clock::time_point{};
+            workload.event_clock_reads += config.egt_event_timing;
+            ++workload.strategy_changes;
+            const double cpu_update_end = worker_cpu::read(config.cpu_timing);
+            stats.add_update_time(to_seconds(update_start, update_end));
+            stats.add_cpu_update_time(cpu_update_end - cpu_sample_end);
 
             ++successes;
             ++event_index;
-            const std::string strategy_dist = format_strategy_distribution(state.strategy_population(), node_count);
+            const std::string strategy_dist = log_events ? format_strategy_distribution(state.strategy_population(), node_count) : std::string{};
             log_event(step_count,
                       sample.edge,
                       sample.source,
@@ -505,8 +531,11 @@ void run_event_loop_naive(const SimulationConfig& config, SimulationState& state
         stop_reason = StopReason::ZeroRate;
     }
 
+    workload.rate_refreshes = state.rate_refreshes() - initial_refreshes;
+    workload.rate_changes = state.rate_changes() - initial_changes;
     stats.set_stop_reason(stop_reason);
     const auto end_time = clock::now();
+    stats.set_cpu_loop_time(worker_cpu::seconds() - cpu_loop_start);
     stats.set_wall_clock(to_seconds(start_time, end_time));
     stats.finalize_acceptance();
     stats.finalize_runtime();
@@ -547,12 +576,18 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
                                StatsCollector& stats,
                                FenwickSampler* fenwick_sampler_ptr,
                                DynamicAliasSampler* alias_sampler_ptr) {
+    stats.set_cpu_timing_enabled(config.cpu_timing);
+    stats.set_event_timing_enabled(config.egt_event_timing);
+    auto& workload = stats.egt_workload();
+    const auto initial_refreshes = state.rate_refreshes();
+    const auto initial_changes = state.rate_changes();
     using clock = std::chrono::steady_clock;
     auto to_seconds = [](const clock::time_point& start, const clock::time_point& end) {
         return std::chrono::duration<double>(end - start).count();
     };
 
     const double rate_eps = SimulationState::rate_epsilon();
+    const double cpu_loop_start = worker_cpu::seconds();
     const auto start_time = clock::now();
     const std::size_t node_count = state.graph().node_count();
     const std::size_t desired_batch = std::max<std::size_t>(1, config.update_mode == UpdateMode::KSync
@@ -566,6 +601,7 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
     auto ensure_invariants = [&]() {
         if (config.enable_asserts) {
             state.assert_invariants();
+            ++workload.invariant_checks;
         }
     };
     ensure_invariants();
@@ -647,6 +683,9 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
     std::size_t step_count = 0;
 
     while (state.total_rate() > rate_eps && (max_steps == 0 || step_count < max_steps)) {
+        if (config.da_diagnostics && alias_sampler_ptr) {
+            alias_sampler_ptr->observe_diagnostics();
+        }
         ++step_count;
         stats.record_step();
         reset_targets();
@@ -665,9 +704,15 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
                 stop_reason = StopReason::ZeroRate;
                 break;
             }
-            const auto sample_start = clock::now();
+            const double cpu_sample_start = worker_cpu::read(config.cpu_timing);
+            const auto sample_start = config.egt_event_timing ? clock::now() : clock::time_point{};
+            ++workload.sample_calls;
             const EdgeId edge = sampler.sample();
-            const auto sample_end = clock::now();
+            const auto sample_end = config.egt_event_timing ? clock::now() : clock::time_point{};
+            const double cpu_sample_end = worker_cpu::read(config.cpu_timing);
+            const auto update_start = config.egt_event_timing && config.cpu_timing ? clock::now() : sample_end;
+            workload.event_clock_reads += config.egt_event_timing ? 2 + static_cast<unsigned>(config.cpu_timing) : 0;
+            stats.add_cpu_sampling_time(cpu_sample_end - cpu_sample_start);
             stats.add_sampling_time(to_seconds(sample_start, sample_end));
             if (edge == kInvalidEdge) {
                 stop_reason = StopReason::SamplerDrained;
@@ -693,6 +738,7 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
             if (source_strategy == target_strategy) {
                 state.refresh_edge_activity(edge);
                 sampler.update_weight(edge, state.edge_rate(edge));
+                ++workload.sampler_update_calls;
                 continue;
             }
 
@@ -707,20 +753,20 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
             bool weight_adjusted = updater.maybe_weight_adjust(changed_edges);
             if (weight_adjusted) {
                 sampler_rebuild = true;
-            } else if (alias_sampler_ptr) {
-                const auto alias_stats = alias_sampler_ptr->stats();
-                if (alias_stats.p_redraw > 0.35 || alias_stats.expected_attempts > 1.8) {
-                    sampler_rebuild = true;
-                }
             }
+            workload.strategy_changes += mutated;
 
             ensure_invariants();
 
             const double total_rate_after = state.total_rate();
             const std::size_t active_after = state.active_edge_count();
             const double edge_rate_after = state.edge_rate(edge);
-            const auto update_end = clock::now();
-            stats.add_update_time(to_seconds(sample_end, update_end));
+            const auto update_end = config.egt_event_timing ? clock::now() : clock::time_point{};
+            workload.event_clock_reads += config.egt_event_timing;
+            ++workload.strategy_changes;
+            const double cpu_update_end = worker_cpu::read(config.cpu_timing);
+            stats.add_update_time(to_seconds(update_start, update_end));
+            stats.add_cpu_update_time(cpu_update_end - cpu_sample_end);
 
             ++successes;
             target_used[target] = 1;
@@ -728,7 +774,7 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
 
             const double adoption_prob = selection_prob > 0.0 ? (edge_rate_before / selection_prob) : 1.0;
             ++event_index;
-            const std::string strategy_dist = format_strategy_distribution(state.strategy_population(), node_count);
+            const std::string strategy_dist = log_events ? format_strategy_distribution(state.strategy_population(), node_count) : std::string{};
             log_event(step_count,
                       edge,
                       source,
@@ -774,17 +820,23 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
         if (sampler_rebuild) {
             if (fenwick_sampler_ptr) {
                 fenwick_sampler_ptr->build(state.edge_rates());
+                ++workload.sampler_build_calls;
             } else if (alias_sampler_ptr) {
-                alias_sampler_ptr->rebuild(state.edge_rates());
-                stats.increment_alias_rebuilds();
+                const auto& rates = state.edge_rates();
+                for (std::size_t edge = 0; edge < rates.size(); ++edge) {
+                    alias_sampler_ptr->update_weight(static_cast<EdgeId>(edge), rates[edge]);
+                    ++workload.sampler_update_calls;
+                }
             } else {
                 sampler.build(state.edge_rates());
+                ++workload.sampler_build_calls;
             }
         } else if (!changed_edges.empty()) {
             std::sort(changed_edges.begin(), changed_edges.end());
             changed_edges.erase(std::unique(changed_edges.begin(), changed_edges.end()), changed_edges.end());
             for (EdgeId changed_edge : changed_edges) {
                 sampler.update_weight(changed_edge, state.edge_rate(changed_edge));
+                ++workload.sampler_update_calls;
             }
         }
 
@@ -817,8 +869,11 @@ void run_fenwick_alias_batches(const SimulationConfig& config,
         stop_reason = StopReason::ZeroRate;
     }
 
+    workload.rate_refreshes = state.rate_refreshes() - initial_refreshes;
+    workload.rate_changes = state.rate_changes() - initial_changes;
     stats.set_stop_reason(stop_reason);
     const auto end_time = clock::now();
+    stats.set_cpu_loop_time(worker_cpu::seconds() - cpu_loop_start);
     stats.set_wall_clock(to_seconds(start_time, end_time));
     stats.finalize_acceptance();
     stats.finalize_runtime();

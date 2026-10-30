@@ -27,23 +27,22 @@ public:
         construct();
     }
 
-    template <typename Generator>
+    template <bool CollectCounters = true, typename Generator>
     size_t sample(Generator&& gen) {
-        counters_ = Counters{};
         std::uniform_int_distribution<size_t> entry_dist(0, R_.size() + P_.size() - 1);
         for (std::uint64_t tries = 0; tries < kMaxRetry; ++tries) {
-            ++counters_.attempts;
+            if constexpr (CollectCounters) ++counters_.attempts;
             size_t i = entry_dist(gen);
             if (i < R_.size()) {
                 double p_acc = R_[i];
                 if (real_dist_(gen) < p_acc) {
-                    ++counters_.successes;
+                    if constexpr (CollectCounters) ++counters_.successes;
                     return i;
                 } else {
-                    ++counters_.rejects;
+                    if constexpr (CollectCounters) ++counters_.rejects;
                 }
             } else {
-                ++counters_.successes;
+                if constexpr (CollectCounters) ++counters_.successes;
                 return P_[i - R_.size()].first;
             }
         }
